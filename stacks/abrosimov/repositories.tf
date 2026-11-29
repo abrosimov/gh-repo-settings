@@ -91,7 +91,14 @@ locals {
       description = "Homebrew tap for abrosimov's command-line tools"
       template    = null
     }
-    "kadmos"           = {}
+    "kadmos" = {}
+    # OpenTofu for the lab server's API objects and the secrets kept in its
+    # OpenBao; setup_lab keeps the host itself.
+    "lab-infra" = {
+      visibility  = "private"
+      description = "OpenTofu for the lab server's API objects and secrets: DNS, OpenBao, Pocket ID, Temporal and LiteLLM"
+      topics      = ["opentofu"]
+    }
     "llm-orchestrator" = {}
     # inspect reports from its own workflow, outside required.
     "llm-tools-configuration" = {

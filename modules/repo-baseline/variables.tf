@@ -66,7 +66,7 @@ variable "ci_gated" {
 }
 
 variable "actions_push_bypass" {
-  description = "Whether the repository's own workflows may push to the default branch past the baseline. Every workflow there reaches the branch through a reviewed pull request first, so this trusts them with what they do after a merge."
+  description = "Whether the repository's own workflows may push to the default branch past the baseline. A deploy key with write access bypasses the ruleset, and the workflows push with it from the DEFAULT_BRANCH_PUSH_KEY Actions secret; OpenTofu creates both. A push with it bypasses every rule, signed commits included, and, unlike a GITHUB_TOKEN push, starts workflow runs. Every workflow there reaches the branch through a reviewed pull request first, so this trusts them with what they do after a merge."
   type        = bool
   default     = false
 }

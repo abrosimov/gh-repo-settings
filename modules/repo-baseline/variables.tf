@@ -47,9 +47,16 @@ variable "default_branch" {
 }
 
 variable "topics" {
-  description = "Repository topics as GitHub reports them, or as declared for a repository OpenTofu is about to create, which gets them at creation. Presentation only: no policy reads them."
+  description = "Repository topics as GitHub reports them, or as declared for a repository OpenTofu is about to create, which gets them at creation. Presentation, except managed-by-renovate, which renovate_enabled alone decides."
   type        = list(string)
   default     = []
+  nullable    = false
+}
+
+variable "renovate_enabled" {
+  description = "Whether the self-hosted Renovate runner covers the repository: it discovers only repositories carrying the topic managed-by-renovate, which this adds when true and removes when false."
+  type        = bool
+  default     = false
 }
 
 variable "ci_gated" {

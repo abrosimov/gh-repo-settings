@@ -20,6 +20,11 @@ locals {
   # Off since 2026-11-01 to save Actions minutes while the baseline settles.
   actions_enabled = false
 
+  # Stack-wide switch for the self-hosted Renovate runner, which covers only
+  # repositories carrying the topic managed-by-renovate. One repository is
+  # switched against it with renovate_enabled in its entry below.
+  renovate_enabled = false
+
   # No template yet: whether this organisation's token may generate from a
   # template another owner holds is untested. Until then a created
   # repository starts empty, with an initial commit.
@@ -28,17 +33,18 @@ locals {
   # Every repository of this owner, forks aside. A repository on GitHub but
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics and is_template apply at creation only;
-  # afterwards they are presentation and stay with GitHub. actions_enabled
-  # and ci_gated are policy and apply on every plan.
+  # afterwards they are presentation and stay with GitHub. actions_enabled,
+  # ci_gated and renovate_enabled are policy and apply on every plan.
   #
   #   "new-service" = {
-  #     visibility      = "private" # required to create
-  #     description     = "…"
-  #     topics          = ["go"]    # optional
-  #     is_template     = false     # optional
-  #     actions_enabled = true      # optional: overrides the stack-wide switch
-  #     ci_gated        = false     # optional: gated by default once Actions are on
-  #     required_checks = ["CI"]    # optional: until the CI exposes required
+  #     visibility       = "private" # required to create
+  #     description      = "…"
+  #     topics           = ["go"]    # optional
+  #     is_template      = false     # optional
+  #     actions_enabled  = true      # optional: overrides the stack-wide switch
+  #     ci_gated         = false     # optional: gated by default once Actions are on
+  #     required_checks  = ["CI"]    # optional: until the CI exposes required
+  #     renovate_enabled = true      # optional: overrides the stack-wide switch
   #   }
   declared_repositories = {}
 
@@ -72,8 +78,9 @@ locals {
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
         actions_enabled = try(repo.actions_enabled, local.actions_enabled)
         # A repository with Actions on is gated unless it says otherwise.
-        ci_gated        = try(repo.ci_gated, repo.actions_enabled, local.actions_enabled)
-        required_checks = try(repo.required_checks, ["required"])
+        ci_gated         = try(repo.ci_gated, repo.actions_enabled, local.actions_enabled)
+        required_checks  = try(repo.required_checks, ["required"])
+        renovate_enabled = try(repo.renovate_enabled, local.renovate_enabled)
       },
     )
   }
@@ -107,9 +114,10 @@ module "repo" {
   is_template    = each.value.is_template
   template       = each.value.template
 
-  actions_enabled = each.value.actions_enabled
-  ci_gated        = each.value.ci_gated
-  required_checks = each.value.required_checks
+  actions_enabled  = each.value.actions_enabled
+  ci_gated         = each.value.ci_gated
+  required_checks  = each.value.required_checks
+  renovate_enabled = each.value.renovate_enabled
 }
 
 # Adopts each declared repository that already exists; a no-op for those

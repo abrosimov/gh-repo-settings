@@ -17,6 +17,11 @@ locals {
   # Off since 2026-11-01 to save Actions minutes while the baseline settles.
   actions_enabled = false
 
+  # Stack-wide switch for the self-hosted Renovate runner, which covers only
+  # repositories carrying the topic managed-by-renovate. One repository is
+  # switched against it with renovate_enabled in its entry below.
+  renovate_enabled = false
+
   # On since every action used by a workflow of a repository with Actions on is
   # pinned. A repository switched on later must have its actions pinned first: an
   # action referenced by tag stops its workflow from starting at all.
@@ -33,7 +38,8 @@ locals {
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics, is_template and template apply at
   # creation only; afterwards they are presentation and stay with GitHub.
-  # actions_enabled and ci_gated are policy and apply on every plan.
+  # actions_enabled, ci_gated and renovate_enabled are policy and apply on
+  # every plan.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
@@ -45,6 +51,7 @@ locals {
   #     ci_gated        = false     # optional: gated by default once Actions are on
   #     required_checks = ["CI"]    # optional: until the CI exposes required
   #     actions_push_bypass = true  # optional: its workflows may push to the default branch
+  #     renovate_enabled = true     # optional: overrides the stack-wide switch
   #   }
   declared_repositories = {
     # GitHub reads default community health files only from a public .github.
@@ -186,6 +193,7 @@ locals {
         required_checks = try(repo.required_checks, ["required"])
         # Off unless a workflow must commit to the default branch itself.
         actions_push_bypass = try(repo.actions_push_bypass, false)
+        renovate_enabled    = try(repo.renovate_enabled, local.renovate_enabled)
       },
     )
   }
@@ -225,6 +233,7 @@ module "repo" {
   actions_push_bypass  = each.value.actions_push_bypass
   actions_required     = each.key == local.delivery_repository
   sha_pinning_required = local.enforce_sha_pinning
+  renovate_enabled     = each.value.renovate_enabled
 }
 
 # Adopts each declared repository that already exists; a no-op for those

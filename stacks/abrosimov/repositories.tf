@@ -50,7 +50,8 @@ locals {
   #     actions_enabled = true      # optional: overrides the stack-wide switch
   #     ci_gated        = false     # optional: gated by default once Actions are on
   #     required_checks = ["CI"]    # optional: until the CI exposes required
-  #     actions_push_bypass = true  # optional: its workflows may push to the default branch
+  #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
+  #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
   #     renovate_enabled = true     # optional: overrides the stack-wide switch
   #   }
   declared_repositories = {

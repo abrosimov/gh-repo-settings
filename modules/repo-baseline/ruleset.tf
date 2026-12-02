@@ -33,12 +33,19 @@ resource "github_repository_ruleset" "baseline" {
 
   # A workflow that must commit to the default branch after a release, such
   # as one rewriting a checksum that cannot exist before the release does.
+  # A deploy key with write access bypasses the ruleset, and the
+  # repository's workflows push with the one below, read from the
+  # DEFAULT_BRANCH_PUSH_KEY secret. A push with it bypasses every rule,
+  # signed commits included, and, unlike a GITHUB_TOKEN push, starts
+  # workflow runs. GitHub names no single key here, so any other deploy key
+  # with write access bypasses too. The GitHub Actions app cannot take this
+  # place: GitHub accepts it as a bypass actor only in an organisation's
+  # repository.
   dynamic "bypass_actors" {
-    for_each = var.actions_push_bypass ? [local.github_actions_integration_id] : []
+    for_each = var.actions_push_bypass ? [1] : []
 
     content {
-      actor_id    = bypass_actors.value
-      actor_type  = "Integration"
+      actor_type  = "DeployKey"
       bypass_mode = "always"
     }
   }
@@ -83,4 +90,32 @@ resource "github_repository_ruleset" "baseline" {
       }
     }
   }
+}
+
+# The deploy key the bypass above lets push. Its private half is kept in
+# the state, which is acceptable only because the state is always
+# encrypted (see the encryption block of each stack and encryption/).
+resource "tls_private_key" "default_branch_push" {
+  count = var.actions_push_bypass ? 1 : 0
+
+  algorithm = "ED25519"
+}
+
+resource "github_repository_deploy_key" "default_branch_push" {
+  count = var.actions_push_bypass ? 1 : 0
+
+  repository = github_repository.this.name
+  title      = "Default branch push (gh-repo-settings)"
+  key        = tls_private_key.default_branch_push[0].public_key_openssh
+  read_only  = false
+}
+
+# The repository's workflows read the key by this name: renaming the
+# secret breaks their push.
+resource "github_actions_secret" "default_branch_push_key" {
+  count = var.actions_push_bypass ? 1 : 0
+
+  repository  = github_repository.this.name
+  secret_name = "DEFAULT_BRANCH_PUSH_KEY"
+  value       = tls_private_key.default_branch_push[0].private_key_openssh
 }

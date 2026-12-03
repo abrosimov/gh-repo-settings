@@ -155,7 +155,7 @@ there.
 
 ## Gating a repository on CI
 
-1. Add an aggregator job to the repository's CI, named exactly `required`:
+1. Add a gate job to the repository's own CI workflow, named exactly `required`:
 
    ```yaml
    required:
@@ -167,8 +167,20 @@ there.
        - run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false
    ```
 
-   A skipped job does not fail the gate, so a job skipped on purpose (`if:` on a release step)
-   is fine. A job skipped because one it needs failed still fails the gate through that failure.
+   Keep the gate in the calling workflow, never in a called (reusable) workflow. The ruleset
+   matches the check name exactly: a job of the calling workflow reports under its own `name`,
+   while a job of a called workflow is not guaranteed to report its check under its own job
+   name.
+
+   The gate must never be skipped, hence `if: always()`: GitHub reports a skipped job as a
+   success, and a skipped required check does not block a merge.
+
+   This expression fails on a failed or cancelled job and lets every skipped job through,
+   including one skipped by mistake; a job skipped because one it needs failed still fails the
+   gate through that failure. A repository that skips jobs by selecting them from the change
+   uses the gate of the [Go CI standard](https://github.com/abrosimov/.github#go-ci-standard)
+   instead: it accepts a skipped job only when the plan did not select it, and fails on a
+   selected job that did not succeed.
 
    The workflow must run on every pull request: a `paths:` filter leaves pull requests outside
    those paths without the check, and they never merge.

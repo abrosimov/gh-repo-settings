@@ -60,7 +60,7 @@ variable "renovate_enabled" {
 }
 
 variable "ci_gated" {
-  description = "Whether required_checks must pass on the default branch. The stacks default it to whether Actions are on; a repository whose CI does not expose the checks yet must declare false, otherwise every merge blocks."
+  description = "Whether required_checks must pass on the default branch. The stacks default it to whether Actions are on; a repository whose CI does not expose the checks yet must declare false, otherwise every merge blocks. The checks come from jobs of the repository's own CI workflow, not of a called (reusable) workflow: see required_checks."
   type        = bool
   default     = false
 }
@@ -90,7 +90,7 @@ variable "sha_pinning_required" {
 }
 
 variable "required_checks" {
-  description = "GitHub Actions jobs that must pass on a gated repository. The aggregator job required is the convention; another list is for a repository whose CI does not expose it yet."
+  description = "Check names, reported by GitHub Actions, that must pass on a gated repository. The convention is the single gate job required, defined in the repository's own CI workflow, never in a called (reusable) workflow, because a job of a called workflow is not guaranteed to report its check under its own job name. The gate runs with if: always(), because a skipped required check does not block a merge; where jobs are selected from the change, it accepts a skipped job only when the job was not selected to run. Another list is for a repository whose CI does not expose required yet."
   type        = list(string)
   default     = ["required"]
 

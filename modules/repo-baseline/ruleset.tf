@@ -66,7 +66,7 @@ resource "github_repository_ruleset" "baseline" {
       # Zero, so a bot's pull request merges on green checks alone: a solo
       # owner has nobody else to approve it.
       required_approving_review_count = 0
-      allowed_merge_methods           = ["merge", "squash"]
+      allowed_merge_methods           = ["merge"]
     }
 
     dynamic "required_status_checks" {

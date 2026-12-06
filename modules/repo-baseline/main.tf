@@ -49,17 +49,15 @@ resource "github_repository" "this" {
   has_wiki     = false
   has_projects = false
 
-  # Merge commits keep a branch's atomic commits reachable; squash is for
-  # single-commit pull requests such as Renovate's. Rebase is off because
-  # GitHub cannot sign the commits it rewrites, which required_signatures
-  # in the ruleset would then refuse.
-  allow_merge_commit          = true
-  merge_commit_title          = "PR_TITLE"
-  merge_commit_message        = "PR_BODY"
-  allow_squash_merge          = true
-  squash_merge_commit_title   = "PR_TITLE"
-  squash_merge_commit_message = "COMMIT_MESSAGES"
-  allow_rebase_merge          = false
+  # Merge commits only: they keep a branch's commits, and the trailers agents
+  # leave on them, reachable from the default branch. Squash would collapse
+  # them. Rebase is off because GitHub cannot sign the commits it rewrites,
+  # which required_signatures in the ruleset would then refuse.
+  allow_merge_commit   = true
+  merge_commit_title   = "PR_TITLE"
+  merge_commit_message = "PR_BODY"
+  allow_squash_merge   = false
+  allow_rebase_merge   = false
 
   allow_auto_merge       = true
   allow_update_branch    = true

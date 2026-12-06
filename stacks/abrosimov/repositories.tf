@@ -135,8 +135,9 @@ locals {
       actions_enabled = true
     }
     "politeia" = {}
-    "proj" = {
-      actions_enabled = true
+    "proj"     = {}
+    "protheke" = {
+      visibility = "private"
     }
     "py-core" = {}
     "renovate-config" = {

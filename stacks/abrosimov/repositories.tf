@@ -138,6 +138,9 @@ locals {
     "proj" = {
       actions_enabled = true
     }
+    "protheke" = {
+      visibility = "private"
+    }
     "py-core" = {}
     "renovate-config" = {
       actions_enabled = true

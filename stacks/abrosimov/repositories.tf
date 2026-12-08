@@ -149,8 +149,11 @@ locals {
       template        = null
       actions_enabled = true
     }
+    # required-tofu reports from its own workflow, for the OpenTofu
+    # configuration under tofu/, outside required.
     "setup_lab" = {
       actions_enabled = true
+      required_checks = ["required", "required-tofu"]
     }
     "tamias" = {
       actions_enabled = true

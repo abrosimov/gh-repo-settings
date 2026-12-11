@@ -114,8 +114,11 @@ locals {
       required_checks = ["required", "inspect"]
     }
     "ncp_database" = {}
+    # Ungated until its CI defines the required job: no workflow on its
+    # default branch reports it, so every pull request would wait forever.
     "nomos" = {
       actions_enabled = true
+      ci_gated        = false
     }
     "obsidian-content-plugin" = {}
     "obsidian-notes"          = {}

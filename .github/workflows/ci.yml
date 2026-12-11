@@ -162,13 +162,20 @@ jobs:
           go build -o "$RUNNER_TEMP/repo-conformance" ./cmd/repo-conformance
           "$RUNNER_TEMP/repo-conformance" --owner abrosimov
 
+  # Scans the commits this change adds for secrets.
+  gitleaks:
+    name: gitleaks
+    permissions:
+      contents: read
+    uses: abrosimov/.github/.github/workflows/gitleaks.yml@5a187a823d67e919f8d8b0d4c14edd86892cb9eb # master
+
   # The one check the baseline ruleset requires, in this repository and in
   # every other one declared ci_gated: it stands for all the jobs above. A job
   # skipped on purpose (plan on a push) does not fail it.
   required:
     name: required
     if: always()
-    needs: [go, tofu, plan]
+    needs: [go, tofu, plan, gitleaks]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed

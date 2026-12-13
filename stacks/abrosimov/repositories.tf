@@ -52,6 +52,7 @@ locals {
   #     required_checks = ["CI"]    # optional: until the CI exposes required
   #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
+  #     owner_push_bypass = true    # optional: the owner pushes to the default branch past every rule
   #     renovate_enabled = true     # optional: overrides the stack-wide switch
   #   }
   declared_repositories = {
@@ -79,7 +80,11 @@ locals {
     "devbox-setup" = {
       actions_enabled = true
     }
-    "drive"                           = {}
+    # The weekly drive-backup LaunchAgent on each of the owner's machines
+    # commits its archives and pushes them to the default branch unattended.
+    "drive" = {
+      owner_push_bypass = true
+    }
     "fpf-to-obsidian-vault-converter" = {}
     "gh-repo-settings" = {
       visibility  = "public"
@@ -201,7 +206,9 @@ locals {
         required_checks = try(repo.required_checks, ["required"])
         # Off unless a workflow must commit to the default branch itself.
         actions_push_bypass = try(repo.actions_push_bypass, false)
-        renovate_enabled    = try(repo.renovate_enabled, local.renovate_enabled)
+        # Off unless a tool on the owner's machine pushes to it unattended.
+        owner_push_bypass = try(repo.owner_push_bypass, false)
+        renovate_enabled  = try(repo.renovate_enabled, local.renovate_enabled)
       },
     )
   }
@@ -239,6 +246,7 @@ module "repo" {
   ci_gated             = each.value.ci_gated
   required_checks      = each.value.required_checks
   actions_push_bypass  = each.value.actions_push_bypass
+  owner_push_bypass    = each.value.owner_push_bypass
   actions_required     = each.key == local.delivery_repository
   sha_pinning_required = local.enforce_sha_pinning
   renovate_enabled     = each.value.renovate_enabled

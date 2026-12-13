@@ -71,6 +71,12 @@ variable "actions_push_bypass" {
   default     = false
 }
 
+variable "owner_push_bypass" {
+  description = "Whether the admin role may push to the default branch directly, past every rule, signed commits included, rather than only merge a pull request past them. For a repository a tool on the owner's machine commits to unattended, such as a scheduled backup: its commits reach the branch without a pull request or CI."
+  type        = bool
+  default     = false
+}
+
 variable "actions_enabled" {
   description = "Whether GitHub Actions is on: the repository's own declaration, or the stack-wide switch when it declares none."
   type        = bool

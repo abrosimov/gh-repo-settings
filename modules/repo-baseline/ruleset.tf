@@ -24,11 +24,13 @@ resource "github_repository_ruleset" "baseline" {
   # red check) but cannot push to the default branch directly, so every
   # change reaches it through a pull request and its CI. This is the only
   # ruleset on a default branch: a second one would narrow the merge methods
-  # or drop the bypass behind the baseline's back.
+  # or drop the bypass behind the baseline's back. A repository declaring
+  # owner_push_bypass lets the owner push past every rule as well, for a
+  # tool that commits to the default branch from the owner's machine.
   bypass_actors {
     actor_id    = local.admin_repository_role_id
     actor_type  = "RepositoryRole"
-    bypass_mode = "pull_request"
+    bypass_mode = var.owner_push_bypass ? "always" : "pull_request"
   }
 
   # A workflow that must commit to the default branch after a release, such

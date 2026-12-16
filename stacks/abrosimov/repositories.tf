@@ -23,11 +23,6 @@ locals {
   # workflow reports blocks every merge.
   ci_gated = false
 
-  # Stack-wide switch for the self-hosted Renovate runner, which covers only
-  # repositories carrying the topic managed-by-renovate. One repository is
-  # switched against it with renovate_enabled in its entry below.
-  renovate_enabled = false
-
   # On since every action used by a workflow of a repository with Actions on is
   # pinned. A repository switched on later must have its actions pinned first: an
   # action referenced by tag stops its workflow from starting at all.
@@ -44,8 +39,8 @@ locals {
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics, is_template and template apply at
   # creation only; afterwards they are presentation and stay with GitHub.
-  # actions_enabled, ci_gated and renovate_enabled are policy and apply on
-  # every plan.
+  # actions_enabled and ci_gated are policy and apply on every plan. Renovate
+  # is no entry's choice: it covers a repository exactly when it is public.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
@@ -59,15 +54,13 @@ locals {
   #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
   #     owner_push_bypass = true    # optional: the owner pushes to the default branch past every rule
-  #     renovate_enabled = true     # optional: overrides the stack-wide switch
   #   }
   declared_repositories = {
     # GitHub reads default community health files only from a public .github.
     ".github" = {
-      visibility       = "public"
-      description      = "Default issue and pull request templates and community health files for every repository of abrosimov"
-      ci_gated         = true
-      renovate_enabled = true
+      visibility  = "public"
+      description = "Default issue and pull request templates and community health files for every repository of abrosimov"
+      ci_gated    = true
     }
     "2026-june-ai-ideas-synthesis" = {}
     "agents-hooks-guard"           = {}
@@ -87,8 +80,7 @@ locals {
       ci_gated = true
     }
     "devbox-setup" = {
-      ci_gated         = true
-      renovate_enabled = true
+      ci_gated = true
     }
     # The weekly drive-backup LaunchAgent on each of the owner's machines
     # commits its archives and pushes them to the default branch unattended.
@@ -97,10 +89,9 @@ locals {
     }
     "fpf-to-obsidian-vault-converter" = {}
     "gh-repo-settings" = {
-      visibility       = "public"
-      description      = "Unified GitHub repository and organisation settings for abrosimov and abrosimov-tech, managed with OpenTofu"
-      ci_gated         = true
-      renovate_enabled = true
+      visibility  = "public"
+      description = "Unified GitHub repository and organisation settings for abrosimov and abrosimov-tech, managed with OpenTofu"
+      ci_gated    = true
     }
     "go-devtools" = {}
     "go-kdl2" = {
@@ -109,7 +100,7 @@ locals {
     "go-provider" = {}
     "grpcApp"     = {}
     # Written to only by goreleaser in the repositories whose casks it holds,
-    # so it needs neither the template's CI nor Renovate.
+    # so it needs none of the template's CI.
     "homebrew-tap" = {
       visibility  = "public"
       description = "Homebrew tap for abrosimov's command-line tools"
@@ -140,7 +131,6 @@ locals {
     "otelcol-otelbox" = {
       ci_gated            = true
       actions_push_bypass = true
-      renovate_enabled    = true
     }
     "personal-iwe-template" = {}
     "pfs" = {
@@ -161,16 +151,14 @@ locals {
     }
     "py-core" = {}
     "renovate-config" = {
-      ci_gated         = true
-      renovate_enabled = true
+      ci_gated = true
     }
     "repo-template" = {
-      visibility       = "public"
-      description      = "Starting point for new repositories: pinned Renovate preset, CI with the required check, Apache-2.0"
-      is_template      = true
-      template         = null
-      ci_gated         = true
-      renovate_enabled = true
+      visibility  = "public"
+      description = "Starting point for new repositories: pinned Renovate preset, CI with the required check, Apache-2.0"
+      is_template = true
+      template    = null
+      ci_gated    = true
     }
     # required-tofu reports from its own workflow, for the OpenTofu
     # configuration under tofu/, outside required.
@@ -223,14 +211,14 @@ locals {
         actions_push_bypass = try(repo.actions_push_bypass, false)
         # Off unless a tool on the owner's machine pushes to it unattended.
         owner_push_bypass = try(repo.owner_push_bypass, false)
-        renovate_enabled  = try(repo.renovate_enabled, local.renovate_enabled)
       },
     )
   }
 }
 
-# Holds the checks of the list against GitHub, so a mismatch stops the plan
-# in a pull request and in the scheduled run on master.
+# Holds the checks of the list, against GitHub and against the policy no
+# entry may declare, so a mismatch stops the plan in a pull request and in
+# the scheduled run on master.
 resource "terraform_data" "inventory" {
   lifecycle {
     precondition {
@@ -241,6 +229,13 @@ resource "terraform_data" "inventory" {
     precondition {
       condition     = alltrue([for name in local.repositories_to_create : try(local.declared_repositories[name].visibility, null) != null])
       error_message = "Repositories in declared_repositories but not on GitHub, without a visibility to create them with: ${join(", ", sort([for name in local.repositories_to_create : name if try(local.declared_repositories[name].visibility, null) == null]))}. Declare a visibility to create one, or remove the entry of one that was archived, transferred or deleted (see the README)."
+    }
+
+    # The module would ignore the attribute, so a private repository declared
+    # with Renovate on would silently stay off.
+    precondition {
+      condition     = alltrue([for name, repo in local.declared_repositories : try(repo.renovate_enabled, null) == null])
+      error_message = "Entries declaring renovate_enabled: ${join(", ", sort([for name, repo in local.declared_repositories : name if try(repo.renovate_enabled, null) != null]))}. Renovate covers a repository exactly when it is public, and a private one cannot be switched on: remove renovate_enabled from these entries."
     }
   }
 }
@@ -264,7 +259,6 @@ module "repo" {
   owner_push_bypass    = each.value.owner_push_bypass
   actions_required     = each.key == local.delivery_repository
   sha_pinning_required = local.enforce_sha_pinning
-  renovate_enabled     = each.value.renovate_enabled
 }
 
 # Adopts each declared repository that already exists; a no-op for those

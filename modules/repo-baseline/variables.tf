@@ -4,7 +4,7 @@ variable "name" {
 }
 
 variable "visibility" {
-  description = "Repository visibility as GitHub reports it. Read, never written: the baseline does not change who can see a repository."
+  description = "Repository visibility as GitHub reports it, or as declared for a repository OpenTofu is about to create. Read, never written: the baseline does not change who can see a repository. The self-hosted Renovate runner covers the repository exactly when it is public."
   type        = string
 
   validation {
@@ -47,16 +47,10 @@ variable "default_branch" {
 }
 
 variable "topics" {
-  description = "Repository topics as GitHub reports them, or as declared for a repository OpenTofu is about to create, which gets them at creation. Presentation, except managed-by-renovate, which renovate_enabled alone decides."
+  description = "Repository topics as GitHub reports them, or as declared for a repository OpenTofu is about to create, which gets them at creation. Presentation, except managed-by-renovate, the topic the self-hosted Renovate runner discovers repositories by: the visibility alone decides it, present on a public repository and absent on any other."
   type        = list(string)
   default     = []
   nullable    = false
-}
-
-variable "renovate_enabled" {
-  description = "Whether the self-hosted Renovate runner covers the repository: it discovers only repositories carrying the topic managed-by-renovate, which this adds when true and removes when false."
-  type        = bool
-  default     = false
 }
 
 variable "ci_gated" {

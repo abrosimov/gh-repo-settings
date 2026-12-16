@@ -7,12 +7,14 @@ locals {
   # silently drops every repository from Renovate.
   renovate_topic = "managed-by-renovate"
 
+  renovate_enabled = local.is_public
+
   # The topics GitHub reports, with the Renovate topic present exactly when
   # renovate_enabled is. Every other topic is read back from GitHub on each
   # plan, so it stays whatever was set there.
   topics = concat(
     [for topic in var.topics : topic if topic != local.renovate_topic],
-    var.renovate_enabled ? [local.renovate_topic] : [],
+    local.renovate_enabled ? [local.renovate_topic] : [],
   )
 }
 
@@ -20,7 +22,7 @@ locals {
 # whether it is a template — are set when OpenTofu creates the repository
 # and stay with whoever edits them on GitHub afterwards, so the baseline can
 # never flip a private repository public. The one exception is the Renovate
-# topic, which is policy and follows renovate_enabled on every plan. Every
+# topic, which is policy and follows the visibility on every plan. Every
 # repository must survive any mistake in this configuration: prevent_destroy
 # stops the plan, archive_on_destroy is the second line.
 resource "github_repository" "this" {

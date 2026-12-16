@@ -26,11 +26,6 @@ locals {
   # workflow reports blocks every merge.
   ci_gated = false
 
-  # Stack-wide switch for the self-hosted Renovate runner, which covers only
-  # repositories carrying the topic managed-by-renovate. One repository is
-  # switched against it with renovate_enabled in its entry below.
-  renovate_enabled = false
-
   # No template yet: whether this organisation's token may generate from a
   # template another owner holds is untested. Until then a created
   # repository starts empty, with an initial commit.
@@ -39,18 +34,18 @@ locals {
   # Every repository of this owner, forks aside. A repository on GitHub but
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics and is_template apply at creation only;
-  # afterwards they are presentation and stay with GitHub. actions_enabled,
-  # ci_gated and renovate_enabled are policy and apply on every plan.
+  # afterwards they are presentation and stay with GitHub. actions_enabled
+  # and ci_gated are policy and apply on every plan. Renovate is no entry's
+  # choice: it covers a repository exactly when it is public.
   #
   #   "new-service" = {
-  #     visibility       = "private" # required to create
-  #     description      = "…"
-  #     topics           = ["go"]    # optional
-  #     is_template      = false     # optional
-  #     actions_enabled  = false     # optional: overrides the stack-wide switch
-  #     ci_gated         = true      # optional: overrides the stack-wide default
-  #     required_checks  = ["CI"]    # optional: until the CI exposes required
-  #     renovate_enabled = true      # optional: overrides the stack-wide switch
+  #     visibility      = "private" # required to create
+  #     description     = "…"
+  #     topics          = ["go"]    # optional
+  #     is_template     = false     # optional
+  #     actions_enabled = false     # optional: overrides the stack-wide switch
+  #     ci_gated        = true      # optional: overrides the stack-wide default
+  #     required_checks = ["CI"]    # optional: until the CI exposes required
   #   }
   declared_repositories = {}
 
@@ -80,19 +75,19 @@ locals {
         default_branch = null
       } : local.discovered_repositories[name],
       {
-        is_template      = try(repo.is_template, false)
-        template         = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
-        actions_enabled  = try(repo.actions_enabled, local.actions_enabled)
-        ci_gated         = try(repo.ci_gated, local.ci_gated)
-        required_checks  = try(repo.required_checks, ["required"])
-        renovate_enabled = try(repo.renovate_enabled, local.renovate_enabled)
+        is_template     = try(repo.is_template, false)
+        template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
+        actions_enabled = try(repo.actions_enabled, local.actions_enabled)
+        ci_gated        = try(repo.ci_gated, local.ci_gated)
+        required_checks = try(repo.required_checks, ["required"])
       },
     )
   }
 }
 
-# Holds the checks of the list against GitHub, so a mismatch stops the plan
-# in a pull request and in the scheduled run on master.
+# Holds the checks of the list, against GitHub and against the policy no
+# entry may declare, so a mismatch stops the plan in a pull request and in
+# the scheduled run on master.
 resource "terraform_data" "inventory" {
   lifecycle {
     precondition {
@@ -103,6 +98,13 @@ resource "terraform_data" "inventory" {
     precondition {
       condition     = alltrue([for name in local.repositories_to_create : try(local.declared_repositories[name].visibility, null) != null])
       error_message = "Repositories in declared_repositories but not on GitHub, without a visibility to create them with: ${join(", ", sort([for name in local.repositories_to_create : name if try(local.declared_repositories[name].visibility, null) == null]))}. Declare a visibility to create one, or remove the entry of one that was archived, transferred or deleted (see the README)."
+    }
+
+    # The module would ignore the attribute, so a private repository declared
+    # with Renovate on would silently stay off.
+    precondition {
+      condition     = alltrue([for name, repo in local.declared_repositories : try(repo.renovate_enabled, null) == null])
+      error_message = "Entries declaring renovate_enabled: ${join(", ", sort([for name, repo in local.declared_repositories : name if try(repo.renovate_enabled, null) != null]))}. Renovate covers a repository exactly when it is public, and a private one cannot be switched on: remove renovate_enabled from these entries."
     }
   }
 }
@@ -119,10 +121,9 @@ module "repo" {
   is_template    = each.value.is_template
   template       = each.value.template
 
-  actions_enabled  = each.value.actions_enabled
-  ci_gated         = each.value.ci_gated
-  required_checks  = each.value.required_checks
-  renovate_enabled = each.value.renovate_enabled
+  actions_enabled = each.value.actions_enabled
+  ci_gated        = each.value.ci_gated
+  required_checks = each.value.required_checks
 }
 
 # Adopts each declared repository that already exists; a no-op for those

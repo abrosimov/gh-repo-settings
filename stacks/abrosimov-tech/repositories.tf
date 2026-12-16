@@ -17,8 +17,14 @@ data "github_repository" "owned" {
 locals {
   # Stack-wide switch for GitHub Actions. One repository is switched against
   # it with actions_enabled in its entry below.
-  # Off since 2026-11-01 to save Actions minutes while the baseline settles.
-  actions_enabled = false
+  actions_enabled = true
+
+  # Stack-wide default for the CI gate. A repository is gated only when its
+  # entry says so, and it says so only once its CI on pull requests reports
+  # required after jobs that do real work and every action it uses is
+  # pinned. A gate with nothing in front of it checks nothing, and a gate no
+  # workflow reports blocks every merge.
+  ci_gated = false
 
   # Stack-wide switch for the self-hosted Renovate runner, which covers only
   # repositories carrying the topic managed-by-renovate. One repository is
@@ -41,8 +47,8 @@ locals {
   #     description      = "…"
   #     topics           = ["go"]    # optional
   #     is_template      = false     # optional
-  #     actions_enabled  = true      # optional: overrides the stack-wide switch
-  #     ci_gated         = false     # optional: gated by default once Actions are on
+  #     actions_enabled  = false     # optional: overrides the stack-wide switch
+  #     ci_gated         = true      # optional: overrides the stack-wide default
   #     required_checks  = ["CI"]    # optional: until the CI exposes required
   #     renovate_enabled = true      # optional: overrides the stack-wide switch
   #   }
@@ -74,11 +80,10 @@ locals {
         default_branch = null
       } : local.discovered_repositories[name],
       {
-        is_template     = try(repo.is_template, false)
-        template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
-        actions_enabled = try(repo.actions_enabled, local.actions_enabled)
-        # A repository with Actions on is gated unless it says otherwise.
-        ci_gated         = try(repo.ci_gated, repo.actions_enabled, local.actions_enabled)
+        is_template      = try(repo.is_template, false)
+        template         = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
+        actions_enabled  = try(repo.actions_enabled, local.actions_enabled)
+        ci_gated         = try(repo.ci_gated, local.ci_gated)
         required_checks  = try(repo.required_checks, ["required"])
         renovate_enabled = try(repo.renovate_enabled, local.renovate_enabled)
       },

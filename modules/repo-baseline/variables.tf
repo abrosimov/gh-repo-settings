@@ -60,7 +60,7 @@ variable "renovate_enabled" {
 }
 
 variable "ci_gated" {
-  description = "Whether required_checks must pass on the default branch. The stacks default it to whether Actions are on; a repository whose CI does not expose the checks yet must declare false, otherwise every merge blocks. The checks come from jobs of the repository's own CI workflow, not of a called (reusable) workflow: see required_checks."
+  description = "Whether required_checks must pass on the default branch. The stacks default it to false: a repository declares true only once its CI on pull requests reports the checks after jobs that do real work, otherwise every merge blocks or passes on an empty gate. The checks come from jobs of the repository's own CI workflow, not of a called (reusable) workflow: see required_checks."
   type        = bool
   default     = false
 }

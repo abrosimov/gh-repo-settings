@@ -11,8 +11,8 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 |---|---|
 | Merging | merge commit only, squash and rebase off; auto-merge on; head branch deleted after merge |
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
-| CI gate | on every repository with Actions on, unless its entry declares `ci_gated = false`, the check `required` from GitHub Actions must pass (`required_checks` names others for a repository whose CI does not expose it yet); not required to be up to date with the base |
-| Actions | on or off per owner or per repository (see below); all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
+| CI gate | on every repository whose entry declares `ci_gated = true` — only once its CI on pull requests reports `required` after jobs that do real work, with every action pinned — the check `required` from GitHub Actions must pass (`required_checks` names others for a repository whose CI does not expose it yet); not required to be up to date with the base |
+| Actions | on everywhere by default, switchable per owner or per repository (see below); all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Security | Dependabot alerts on (Renovate reads them), Dependabot security pull requests off (Renovate raises them); secret scanning and push protection on public repositories |
 | Renovate | the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which `renovate_enabled` adds or removes, per owner (`renovate_enabled` in the stack) or per repository (its entry wins); off everywhere by default |
 
@@ -45,7 +45,7 @@ aside. Add an entry with a visibility and merge:
 "new-service" = {
   visibility       = "private"
   description      = "What it is for"
-  actions_enabled  = true # optional
+  ci_gated         = true # optional, once its CI does real work
   renovate_enabled = true # optional
 }
 ```
@@ -185,12 +185,15 @@ there.
    The workflow must run on every pull request: a `paths:` filter leaves pull requests outside
    those paths without the check, and they never merge.
 
-2. Once it is on the default branch, the repository is gated as soon as Actions are on for it.
-   Until then, its entry declares `ci_gated = false`, or `required_checks` with the jobs its CI
-   does report.
+2. Once it is on the default branch, and the jobs in front of the gate do real work rather than
+   only lint the workflows, declare `ci_gated = true` in the repository's entry (with
+   `required_checks` when its CI reports other checks too). Every action the workflow uses must
+   be pinned to a full commit SHA first: with pinning enforced, a workflow that references an
+   action by tag never starts.
 
 Gating a repository whose CI does not report the checks blocks every merge, because they never
-report.
+report; gating one with nothing in front of the gate checks nothing. Repositories are therefore
+ungated by default.
 
 ## Switching GitHub Actions on or off
 

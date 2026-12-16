@@ -14,13 +14,14 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 | CI gate | on every repository whose entry declares `ci_gated = true` — only once its CI on pull requests reports `required` after jobs that do real work, with every action pinned — the check `required` from GitHub Actions must pass (`required_checks` names others for a repository whose CI does not expose it yet); not required to be up to date with the base |
 | Actions | on everywhere by default, switchable per owner or per repository (see below); all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Security | Dependabot alerts on (Renovate reads them), Dependabot security pull requests off (Renovate raises them); secret scanning and push protection on public repositories |
-| Renovate | the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which `renovate_enabled` adds or removes, per owner (`renovate_enabled` in the stack) or per repository (its entry wins); off everywhere by default |
+| Renovate | on for every public repository and off for every other: the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which the baseline adds to a public repository and removes from any other. There is no switch, and an entry declaring `renovate_enabled` stops the plan |
 
 The default branch is always `master`. Identity and presentation — name, description, topics,
 visibility — are set only when OpenTofu creates a repository and never touched afterwards. The one
-exception is the topic `managed-by-renovate`: it is policy, follows `renovate_enabled` on every
-plan, and is added or removed on GitHub by the next apply whatever was set there by hand. Every
-other topic stays with GitHub.
+exception is the topic `managed-by-renovate`: it is policy, follows the visibility GitHub reports
+(the declared one for a repository about to be created) on every plan, and is added or removed on
+GitHub by the next apply whatever was set there by hand. A repository made public or private on
+GitHub gains or loses Renovate on the next apply. Every other topic stays with GitHub.
 
 ## Layout
 
@@ -43,10 +44,9 @@ aside. Add an entry with a visibility and merge:
 
 ```hcl
 "new-service" = {
-  visibility       = "private"
-  description      = "What it is for"
-  ci_gated         = true # optional, once its CI does real work
-  renovate_enabled = true # optional
+  visibility  = "private"
+  description = "What it is for"
+  ci_gated    = true # optional, once its CI does real work
 }
 ```
 
@@ -57,9 +57,10 @@ template yet. Later changes to the template never reach repositories already gen
 
 Visibility, description, topics and `is_template` are presentation, set at creation only; later
 edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). The policy
-switches `actions_enabled`, `ci_gated` and `renovate_enabled` live in the entry and apply on every
-plan: they are changed here, never on GitHub. `managed-by-renovate` is therefore the one topic not
-to edit on GitHub, and declaring it in `topics` has no effect.
+switches `actions_enabled` and `ci_gated` live in the entry and apply on every plan: they are
+changed here, never on GitHub. Renovate has no switch: it follows the visibility, so
+`managed-by-renovate` is the one topic not to edit on GitHub, and declaring it in `topics` has no
+effect.
 
 The list and GitHub must agree. A repository created by hand on GitHub stops every plan until it has
 an entry — the plan names it — and the daily scheduled plan on `master` fails until then, which

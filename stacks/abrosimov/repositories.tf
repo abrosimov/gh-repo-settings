@@ -116,7 +116,7 @@ locals {
       description = "Homebrew tap for abrosimov's command-line tools"
       template    = null
     }
-    "kadmos" = {}
+    "kadmos"                  = {}
     "llm-orchestrator"        = {}
     "llm-tools-configuration" = {}
     "mechane" = {

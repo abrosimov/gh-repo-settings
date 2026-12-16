@@ -78,6 +78,7 @@ locals {
     "arche-go" = {
       ci_gated = true
     }
+    "arche-py" = {}
     "autarkeia" = {
       visibility = "private"
       ci_gated   = true
@@ -115,14 +116,7 @@ locals {
       description = "Homebrew tap for abrosimov's command-line tools"
       template    = null
     }
-    "kadmos" = {}
-    # OpenTofu for the lab server's API objects and the secrets kept in its
-    # OpenBao; setup_lab keeps the host itself.
-    "lab-infra" = {
-      visibility  = "private"
-      description = "OpenTofu for the lab server's API objects and secrets: DNS, OpenBao, Pocket ID, Temporal and LiteLLM"
-      topics      = ["opentofu"]
-    }
+    "kadmos"                  = {}
     "llm-orchestrator"        = {}
     "llm-tools-configuration" = {}
     "mechane" = {
@@ -159,7 +153,6 @@ locals {
     "protheke" = {
       visibility = "private"
     }
-    "py-core" = {}
     "renovate-config" = {
       ci_gated         = true
       renovate_enabled = true
@@ -283,4 +276,10 @@ import {
 moved {
   from = module.repo["go-core"]
   to   = module.repo["arche-go"]
+}
+
+# py-core was renamed to arche-py on GitHub, the same way.
+moved {
+  from = module.repo["py-core"]
+  to   = module.repo["arche-py"]
 }

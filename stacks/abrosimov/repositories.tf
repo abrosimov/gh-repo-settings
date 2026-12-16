@@ -96,6 +96,11 @@ locals {
     "drive" = {
       owner_push_bypass = true
     }
+    "ergaleia" = {
+      visibility  = "public"
+      description = "One command-line tool for the owner's projects, artefacts and AI agent tools"
+      topics      = ["go", "cli"]
+    }
     "fpf-to-obsidian-vault-converter" = {}
     "gh-repo-settings" = {
       visibility       = "public"

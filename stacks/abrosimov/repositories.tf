@@ -14,8 +14,14 @@ data "github_repository" "owned" {
 locals {
   # Stack-wide switch for GitHub Actions. One repository is switched against
   # it with actions_enabled in its entry below.
-  # Off since 2026-11-01 to save Actions minutes while the baseline settles.
-  actions_enabled = false
+  actions_enabled = true
+
+  # Stack-wide default for the CI gate. A repository is gated only when its
+  # entry says so, and it says so only once its CI on pull requests reports
+  # required after jobs that do real work and every action it uses is
+  # pinned. A gate with nothing in front of it checks nothing, and a gate no
+  # workflow reports blocks every merge.
+  ci_gated = false
 
   # Stack-wide switch for the self-hosted Renovate runner, which covers only
   # repositories carrying the topic managed-by-renovate. One repository is
@@ -47,8 +53,8 @@ locals {
   #     topics          = ["go"]    # optional
   #     is_template     = false     # optional
   #     template        = null      # optional: an empty repository instead
-  #     actions_enabled = true      # optional: overrides the stack-wide switch
-  #     ci_gated        = false     # optional: gated by default once Actions are on
+  #     actions_enabled = false     # optional: overrides the stack-wide switch
+  #     ci_gated        = true      # optional: overrides the stack-wide default
   #     required_checks = ["CI"]    # optional: until the CI exposes required
   #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
@@ -58,27 +64,31 @@ locals {
   declared_repositories = {
     # GitHub reads default community health files only from a public .github.
     ".github" = {
-      visibility      = "public"
-      description     = "Default issue and pull request templates and community health files for every repository of abrosimov"
-      actions_enabled = true
+      visibility       = "public"
+      description      = "Default issue and pull request templates and community health files for every repository of abrosimov"
+      ci_gated         = true
+      renovate_enabled = true
     }
     "2026-june-ai-ideas-synthesis" = {}
     "agents-hooks-guard"           = {}
     "aletheia"                     = {}
-    "apme"                         = {}
+    "apme" = {
+      ci_gated = true
+    }
     "arche-go" = {
-      actions_enabled = true
+      ci_gated = true
     }
     "autarkeia" = {
-      visibility      = "private"
-      actions_enabled = true
+      visibility = "private"
+      ci_gated   = true
     }
     "cv" = {}
     "daidalos" = {
-      actions_enabled = true
+      ci_gated = true
     }
     "devbox-setup" = {
-      actions_enabled = true
+      ci_gated         = true
+      renovate_enabled = true
     }
     # The weekly drive-backup LaunchAgent on each of the owner's machines
     # commits its archives and pushes them to the default branch unattended.
@@ -87,18 +97,19 @@ locals {
     }
     "fpf-to-obsidian-vault-converter" = {}
     "gh-repo-settings" = {
-      visibility  = "public"
-      description = "Unified GitHub repository and organisation settings for abrosimov and abrosimov-tech, managed with OpenTofu"
-      ci_gated    = true
+      visibility       = "public"
+      description      = "Unified GitHub repository and organisation settings for abrosimov and abrosimov-tech, managed with OpenTofu"
+      ci_gated         = true
+      renovate_enabled = true
     }
     "go-devtools" = {}
     "go-kdl2" = {
-      actions_enabled = true
+      ci_gated = true
     }
     "go-provider" = {}
     "grpcApp"     = {}
     # Written to only by goreleaser in the repositories whose casks it holds,
-    # so it needs neither the template's CI and Renovate nor Actions.
+    # so it needs neither the template's CI nor Renovate.
     "homebrew-tap" = {
       visibility  = "public"
       description = "Homebrew tap for abrosimov's command-line tools"
@@ -112,32 +123,24 @@ locals {
       description = "OpenTofu for the lab server's API objects and secrets: DNS, OpenBao, Pocket ID, Temporal and LiteLLM"
       topics      = ["opentofu"]
     }
-    "llm-orchestrator" = {}
-    # inspect reports from its own workflow, outside required.
-    "llm-tools-configuration" = {
-      actions_enabled = true
-      required_checks = ["required", "inspect"]
-    }
+    "llm-orchestrator"        = {}
+    "llm-tools-configuration" = {}
     "mechane" = {
       visibility  = "public"
       description = "macOS tweaks, keyboard layouts and small wrappers"
       topics      = ["macos"]
     }
-    "ncp_database" = {}
-    # Ungated until its CI defines the required job: no workflow on its
-    # default branch reports it, so every pull request would wait forever.
-    "nomos" = {
-      actions_enabled = true
-      ci_gated        = false
-    }
+    "ncp_database"            = {}
+    "nomos"                   = {}
     "obsidian-content-plugin" = {}
     "obsidian-notes"          = {}
     "obsidian-tasks-system"   = {}
     # Its release workflow commits the Homebrew formula's checksums to the
     # default branch once the release they describe exists.
     "otelcol-otelbox" = {
-      actions_enabled     = true
+      ci_gated            = true
       actions_push_bypass = true
+      renovate_enabled    = true
     }
     "personal-iwe-template" = {}
     "pfs" = {
@@ -145,35 +148,43 @@ locals {
       description = "Personal finance system: budgeting and tracking of equity and assets"
     }
     "pinax" = {
-      actions_enabled = true
+      ci_gated = true
     }
-    "politeia" = {}
-    "proj"     = {}
+    "politeia" = {
+      ci_gated = true
+    }
+    "proj" = {
+      ci_gated = true
+    }
     "protheke" = {
       visibility = "private"
     }
     "py-core" = {}
     "renovate-config" = {
-      actions_enabled = true
+      ci_gated         = true
+      renovate_enabled = true
     }
     "repo-template" = {
-      visibility      = "public"
-      description     = "Starting point for new repositories: pinned Renovate preset, CI with the required check, Apache-2.0"
-      is_template     = true
-      template        = null
-      actions_enabled = true
+      visibility       = "public"
+      description      = "Starting point for new repositories: pinned Renovate preset, CI with the required check, Apache-2.0"
+      is_template      = true
+      template         = null
+      ci_gated         = true
+      renovate_enabled = true
     }
     # required-tofu reports from its own workflow, for the OpenTofu
     # configuration under tofu/, outside required.
     "setup_lab" = {
-      actions_enabled = true
+      ci_gated        = true
       required_checks = ["required", "required-tofu"]
     }
     "tamias" = {
-      actions_enabled = true
+      ci_gated = true
     }
-    "vddl"                      = {}
-    "warp-and-weft"             = {}
+    "vddl" = {}
+    "warp-and-weft" = {
+      ci_gated = true
+    }
     "workbench-design-spec-tmp" = {}
   }
 
@@ -206,8 +217,7 @@ locals {
         is_template     = try(repo.is_template, false)
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
         actions_enabled = try(repo.actions_enabled, local.actions_enabled)
-        # A repository with Actions on is gated unless it says otherwise.
-        ci_gated        = try(repo.ci_gated, repo.actions_enabled, local.actions_enabled)
+        ci_gated        = try(repo.ci_gated, local.ci_gated)
         required_checks = try(repo.required_checks, ["required"])
         # Off unless a workflow must commit to the default branch itself.
         actions_push_bypass = try(repo.actions_push_bypass, false)

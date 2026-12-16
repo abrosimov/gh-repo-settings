@@ -118,6 +118,11 @@ locals {
       actions_enabled = true
       required_checks = ["required", "inspect"]
     }
+    "mechane" = {
+      visibility  = "public"
+      description = "macOS tweaks, keyboard layouts and small wrappers"
+      topics      = ["macos"]
+    }
     "ncp_database" = {}
     # Ungated until its CI defines the required job: no workflow on its
     # default branch reports it, so every pull request would wait forever.

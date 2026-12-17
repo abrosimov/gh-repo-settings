@@ -222,6 +222,7 @@ func (j *job) json(runID int64) map[string]any {
 		"html_url":   jobURL(runID, j.id),
 		"created_at": timeText(j.created),
 		"started_at": timeText(j.started),
+		"run_id":     runID,
 	}
 }
 
@@ -335,7 +336,7 @@ func runOf(id int64, status string) run {
 
 func pullRepo(p pull, jobs ...job) repo {
 	pullRun := run{id: 1000 + int64(p.number), name: "ci", sha: p.sha, status: "in_progress", created: ago(30 * time.Minute), jobs: jobs}
-	return repo{name: testRepo, pulls: []pull{p}, runs: []run{pullRun}}
+	return repo{name: testRepo, pulls: []pull{p}, runs: []run{pullRun}, rules: map[string][]string{p.base: {"required"}}}
 }
 
 func runRepo(runs ...run) repo {
@@ -502,7 +503,7 @@ func TestScanClassifiesEachRequiredCheckByTheJobThatReportsIt(t *testing.T) {
 		{"stale", []job{jobOf(1, "required", "completed", "stale", old)}, nil},
 		{"completed without a conclusion", []job{jobOf(1, "required", "completed", "", old)}, nil},
 		{"queued", []job{jobOf(1, "required", "queued", "", old)}, []blocked.Kind{blocked.KindStuckCheck}},
-		{"in progress", []job{jobOf(1, "required", "in_progress", "", old)}, []blocked.Kind{blocked.KindStuckCheck}},
+		{"in progress", []job{jobOf(1, "required", "in_progress", "", old)}, nil},
 		{"waiting", []job{jobOf(1, "required", "waiting", "", old)}, []blocked.Kind{blocked.KindStuckCheck}},
 		{"pending", []job{jobOf(1, "required", "pending", "", old)}, []blocked.Kind{blocked.KindStuckCheck}},
 		{"requested", []job{jobOf(1, "required", "requested", "", old)}, []blocked.Kind{blocked.KindStuckCheck}},
@@ -681,7 +682,7 @@ func TestScanReportsAStuckCheckBesideAMissingOne(t *testing.T) {
 			p := newPull(12)
 			p.committed = ago(tc.committed)
 			world := pullRepo(p, jobOf(31, "lint", "queued", "", ago(2*time.Hour)))
-			world.rules = map[string][]string{"main": {"lint"}}
+			world.rules = map[string][]string{"main": {"lint", "required"}}
 
 			_, result := scan(t, world)
 
@@ -707,7 +708,7 @@ func TestScanReportsOnlyTheMissingCheckBesideARedOne(t *testing.T) {
 	p := newPull(12)
 	p.mergeable = "blocked"
 	world := pullRepo(p, jobOf(31, "lint", "completed", "failure", ago(2*time.Hour)))
-	world.rules = map[string][]string{"main": {"lint"}}
+	world.rules = map[string][]string{"main": {"lint", "required"}}
 
 	_, result := scan(t, world)
 
@@ -733,7 +734,7 @@ func TestScanReadsTheRequiredChecksOncePerBaseBranch(t *testing.T) {
 	world := repo{
 		name:  testRepo,
 		pulls: []pull{first, second, release, draft},
-		rules: map[string][]string{"release/1.0": {"release-gate"}},
+		rules: map[string][]string{"main": {"required"}, "release/1.0": {"required", "release-gate"}},
 	}
 	for _, p := range world.pulls {
 		passing := []job{passed(int64(p.number), "required")}
@@ -788,12 +789,97 @@ func TestScanReportsAStuckRunOnlyPastTheGrace(t *testing.T) {
 }
 
 func TestScanReportsARunWaitingToStartUnderEveryStatusThatMeansWaiting(t *testing.T) {
-	for _, status := range []string{"queued", "waiting", "pending", "requested", "action_required"} {
+	for _, status := range []string{"queued", "waiting", "pending", "requested"} {
 		t.Run(status, func(t *testing.T) {
 			_, result := scan(t, runRepo(runOf(5, status)))
 
 			requireKinds(t, result.Findings, blocked.KindStuckRun)
 		})
+	}
+}
+
+func TestScanReportsAnActionRequiredRunOnlyWhileAnOpenPullRequestHeadWaitsOnIt(t *testing.T) {
+	month := 30 * 24 * time.Hour
+	stuck := []blocked.Kind{blocked.KindStuckRun}
+	cases := []struct {
+		name     string
+		draft    bool
+		runSHA   string
+		age      time.Duration
+		withPull bool
+		want     []blocked.Kind
+	}{
+		{name: "no pull request", runSHA: "sha-run-5", age: month},
+		{name: "a pull request on another head", runSHA: "sha-elsewhere", age: month, withPull: true},
+		{name: "an open pull request on its head", runSHA: "sha-12", age: month, withPull: true, want: stuck},
+		{name: "a draft pull request on its head", runSHA: "sha-12", age: month, withPull: true, draft: true, want: stuck},
+		{name: "an open pull request on its head inside the grace", runSHA: "sha-12", age: grace, withPull: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			waiting := runOf(5, "action_required")
+			waiting.sha, waiting.created = tc.runSHA, ago(tc.age)
+			world := runRepo(waiting)
+			if tc.withPull {
+				p := newPull(12)
+				p.draft = tc.draft
+				world = pullRepo(p, passed(1, "required"))
+				world.runs = append(world.runs, waiting)
+			}
+
+			_, result := scan(t, world)
+
+			requireKinds(t, result.Findings, tc.want...)
+		})
+	}
+}
+
+func TestScanReportsAWaitingRunOnceWhenItsWaitingJobsAreAlreadyAStuckCheck(t *testing.T) {
+	p := newPull(12)
+	world := pullRepo(p, jobOf(31, "required", "queued", "", ago(2*time.Hour)))
+	world.runs[0].status, world.runs[0].created = "queued", ago(2*time.Hour)
+
+	_, result := scan(t, world)
+
+	requireFindings(t, result.Findings, pullFindingOf(blocked.KindStuckCheck, &p, "required", jobURL(1012, 31), ago(2*time.Hour)))
+}
+
+func TestScanReportsAWaitingRunWhoseWaitingJobsAreNotRequiredChecksAsAStuckRun(t *testing.T) {
+	p := newPull(12)
+	world := pullRepo(p, jobOf(31, "lint", "queued", "", ago(2*time.Hour)))
+	world.runs[0].status, world.runs[0].created = "queued", ago(2*time.Hour)
+	world.runs = append(world.runs, run{id: 2000, name: "ci", sha: p.sha, status: "in_progress", jobs: []job{passed(2, "required")}})
+
+	_, result := scan(t, world)
+
+	requireFindings(t, result.Findings, blocked.Finding{
+		Kind: blocked.KindStuckRun, Repository: testOwner + "/" + testRepo, Place: "", Name: "ci", Link: runURL(1012), Since: ago(2 * time.Hour),
+	})
+}
+
+func TestScanDoesNotCallARunningCheckBlockedHoweverLongItRuns(t *testing.T) {
+	p := newPull(12)
+	p.mergeable = "blocked"
+
+	fake, result := scan(t, pullRepo(p, jobOf(31, "required", "in_progress", "", ago(30*24*time.Hour))))
+
+	requireFindings(t, result.Findings)
+	if got := fake.Count(repoPrefix + "/pulls/12"); got != 0 {
+		t.Errorf("the pull request read in full %d times, want 0: a running check settles nothing", got)
+	}
+}
+
+func TestScanRequiresNothingOfAPullRequestIntoABranchNoRulesetGates(t *testing.T) {
+	p := newPull(5)
+	p.base = "dev"
+	world := pullRepo(p)
+	world.rules, world.runs = nil, nil
+
+	fake, result := scan(t, world)
+
+	requireFindings(t, result.Findings)
+	if got := fake.Count(repoPrefix + "/rules/branches/dev"); got != 1 {
+		t.Errorf("the rules of dev requested %d times, want 1", got)
 	}
 }
 

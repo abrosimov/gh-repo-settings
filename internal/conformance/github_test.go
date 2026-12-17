@@ -930,6 +930,31 @@ func TestRepositoriesAddsTheContextsOfEveryStatusRuleToTheBaselineSortedWithoutD
 	requireGate(t, repositories, []string{"Zeta", "lint", "required", "test"}, []string{"Zeta", "lint", "required", "test"})
 }
 
+func TestRepositoriesRequireTheGateCheckWhateverTheRulesetsList(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules []map[string]any
+		want  []string
+	}{
+		{"the rules list nothing", []map[string]any{}, []string{"required"}},
+		{"the rules list another check", []map[string]any{statusRule("lint")}, []string{"lint", "required"}},
+		{"the rules list the gate check themselves", []map[string]any{statusRule("required")}, []string{"required"}},
+		{"the rules list both, twice over", []map[string]any{statusRule("required", "lint"), statusRule("lint")}, []string{"lint", "required"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gate{head: headSHA, rules: tc.rules, commits: []commitJobs{jobsOf(headSHA, "lint", "required")}}
+
+			_, repositories, err := projectWithGate(t, g)
+
+			if err != nil {
+				t.Fatalf("Repositories: %v", err)
+			}
+			requireGate(t, repositories, tc.want, []string{"lint", "required"})
+		})
+	}
+}
+
 func TestRepositoriesPicksTheLastMergedPullRequestByMergeTimeNotByUpdateOrder(t *testing.T) {
 	g := gate{
 		head:    headSHA,

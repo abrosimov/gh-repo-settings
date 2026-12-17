@@ -72,6 +72,7 @@ func jobJSON(id int64, name string, overrides map[string]any) map[string]any {
 		"html_url":   "https://github.com/" + testOwner + "/" + testRepo + "/actions/runs/1/job/" + strconv.FormatInt(id, 10),
 		"created_at": "2026-01-02T03:04:05Z",
 		"started_at": "2026-01-02T03:05:06Z",
+		"run_id":     11,
 	}
 	maps.Copy(job, overrides)
 	return job
@@ -163,18 +164,19 @@ func TestRequiredChecks(t *testing.T) {
 		body  string
 		want  []string
 	}{
-		{name: "no rules still requires the baseline check", rules: []map[string]any{}, want: []string{"required"}},
-		{name: "a null body is no rules", body: "null", want: []string{"required"}},
-		{name: "a context is added to the baseline", rules: []map[string]any{statusRule("lint")}, want: []string{"lint", "required"}},
+		{name: "no rules require nothing", rules: []map[string]any{}, want: nil},
+		{name: "a null body is no rules", body: "null", want: nil},
+		{name: "a context a rule lists is required", rules: []map[string]any{statusRule("lint")}, want: []string{"lint"}},
+		{name: "a context named required is listed like any other", rules: []map[string]any{statusRule("required")}, want: []string{"required"}},
 		{
-			name:  "contexts are de-duplicated across rules and against the baseline, then sorted",
+			name:  "contexts are de-duplicated across rules, then sorted",
 			rules: []map[string]any{statusRule("test", "lint", "required"), statusRule("lint", "Zeta", "alpha")},
 			want:  []string{"Zeta", "alpha", "lint", "required", "test"},
 		},
 		{
 			name:  "other rule types are ignored, whatever their parameters hold",
 			rules: append(slices.Clone(decoys), statusRule("lint")),
-			want:  []string{"lint", "required"},
+			want:  []string{"lint"},
 		},
 		{
 			name: "a status rule with no usable parameters adds nothing",
@@ -183,7 +185,7 @@ func TestRequiredChecks(t *testing.T) {
 				{"type": "required_status_checks", "parameters": nil},
 				{"type": "required_status_checks", "parameters": map[string]any{"required_status_checks": []map[string]any{}}},
 			},
-			want: []string{"required"},
+			want: nil,
 		},
 	}
 	for _, tc := range cases {
@@ -224,7 +226,7 @@ func TestRequiredChecksFollowsPagesAndEscapesTheBranch(t *testing.T) {
 
 	got, err := client.RequiredChecks(t.Context(), testOwner, testRepo, "release/1.0 beta")
 
-	if err != nil || !slices.Equal(got, []string{"lint", "required", "test"}) {
+	if err != nil || !slices.Equal(got, []string{"lint", "test"}) {
 		t.Errorf("RequiredChecks = %q, %v; want the checks of both pages", got, err)
 	}
 	requirePaths(t, fake, branchPath, branchPath)
@@ -249,8 +251,8 @@ func TestRequiredChecksRetriesATransientStatus(t *testing.T) {
 
 	got, err := client.RequiredChecks(t.Context(), testOwner, testRepo, testBranch)
 
-	if err != nil || !slices.Equal(got, []string{"required"}) {
-		t.Errorf("RequiredChecks = %q, %v; want the baseline", got, err)
+	if err != nil || len(got) != 0 {
+		t.Errorf("RequiredChecks = %q, %v; want nothing required", got, err)
 	}
 	requireBackoffs(t, fake, 1)
 }
@@ -450,7 +452,7 @@ func commitJobsRoutes() map[string]handler {
 	return map[string]handler{
 		runsPath:       respondJSON(runsPage(runJSON(11, nil), runJSON(12, nil))),
 		jobsPathOf(11): respondJSON(jobsPage(jobJSON(101, "required", nil), jobJSON(102, "lint", nil))),
-		jobsPathOf(12): respondJSON(jobsPage(jobJSON(103, "deploy", map[string]any{"status": "queued", "conclusion": nil}))),
+		jobsPathOf(12): respondJSON(jobsPage(jobJSON(103, "deploy", map[string]any{"status": "queued", "conclusion": nil, "run_id": 12}))),
 	}
 }
 
@@ -495,6 +497,9 @@ func TestCommitJobsDecodesEachJob(t *testing.T) {
 		!strings.HasSuffix(required.HTMLURL, "/job/101") ||
 		!required.CreatedAt.Equal(mustTime(t, "2026-01-02T03:04:05Z")) || !required.StartedAt.Equal(mustTime(t, "2026-01-02T03:05:06Z")) {
 		t.Errorf("required job = %+v, want the decoded fields", required)
+	}
+	if required.RunID != 11 || deploy.RunID != 12 {
+		t.Errorf("run IDs = %d and %d, want the runs 11 and 12 the jobs belong to", required.RunID, deploy.RunID)
 	}
 	if deploy.Status != "queued" || deploy.Conclusion != "" {
 		t.Errorf("deploy job = %+v, want queued with no conclusion", deploy)

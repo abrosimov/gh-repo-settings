@@ -404,6 +404,84 @@ func TestCheckExemptsTheDefaultsRepositoryFromOverridesButNotFromReportedChecks(
 	}
 }
 
+func violatingEverything(name string, required, reported []string) conformance.Repository {
+	repo := gatedRepository(name, required, reported)
+	repo.Licence = "MIT"
+	repo.Root = []conformance.Entry{file("CONTRIBUTING.md"), file("SECURITY.md")}
+	return repo
+}
+
+func TestCheckGateAppliesOnlyTheRuleThatAJobReportsEveryRequiredCheck(t *testing.T) {
+	repositories := []conformance.Repository{
+		violatingEverything("zeta", []string{"lint", "required"}, []string{"lint"}),
+		violatingEverything("alpha", []string{"required"}, nil),
+		violatingEverything("fine", []string{"required"}, []string{"required"}),
+	}
+
+	gate := conformance.CheckGate(repositories)
+	all := conformance.Check(repositories)
+
+	want := []conformance.Violation{
+		{
+			Repository: "abrosimov/alpha", Rule: conformance.RuleUnreportedChecks,
+			Detail: "required reported by no GitHub Actions job on the head of main or of its last merged pull request",
+		},
+		{
+			Repository: "abrosimov/zeta", Rule: conformance.RuleUnreportedChecks,
+			Detail: "required reported by no GitHub Actions job on the head of main or of its last merged pull request",
+		},
+	}
+	if !equalViolations(gate.Violations, want) {
+		t.Errorf("Violations = %+v, want %+v", gate.Violations, want)
+	}
+	if gate.Checked != 3 {
+		t.Errorf("Checked = %d, want 3", gate.Checked)
+	}
+	for _, violation := range want {
+		if !slices.Contains(all.Violations, violation) {
+			t.Errorf("Check lacks the violation %+v that CheckGate reports", violation)
+		}
+	}
+	if len(all.Violations) <= len(gate.Violations) {
+		t.Errorf("Check reported %d violations, want more than CheckGate's %d (licence and overrides too)",
+			len(all.Violations), len(gate.Violations))
+	}
+}
+
+func TestCheckGateLeavesLicenceAndOverridesAloneWhenTheGateIsReported(t *testing.T) {
+	result := conformance.CheckGate([]conformance.Repository{violatingEverything("project", []string{"required"}, []string{"required"})})
+
+	if len(result.Violations) != 0 || result.Checked != 1 {
+		t.Errorf("result = %+v, want no violations and one repository checked", result)
+	}
+}
+
+func TestCheckGateSkipsForkArchivedAndEmptyRepositoriesAndCountsTheRest(t *testing.T) {
+	fork := violatingEverything("forked", []string{"required"}, nil)
+	fork.Fork = true
+	archived := violatingEverything("archived", []string{"required"}, nil)
+	archived.Archived = true
+	empty := violatingEverything("empty", []string{"required"}, nil)
+	empty.Empty = true
+	kept := violatingEverything("kept", []string{"required"}, nil)
+	clean := violatingEverything("clean", []string{"required"}, []string{"required"})
+
+	result := conformance.CheckGate([]conformance.Repository{fork, archived, empty, kept, clean})
+
+	if result.Checked != 2 {
+		t.Errorf("Checked = %d, want 2", result.Checked)
+	}
+	if len(result.Violations) != 1 || result.Violations[0].Repository != "abrosimov/kept" {
+		t.Errorf("Violations = %+v, want only the repository that is checked and unreported", result.Violations)
+	}
+}
+
+func TestCheckGateOfNoRepositoriesConforms(t *testing.T) {
+	if result := conformance.CheckGate(nil); len(result.Violations) != 0 || result.Checked != 0 {
+		t.Errorf("result = %+v, want the zero result", result)
+	}
+}
+
 func TestUnreportedChecksViolationString(t *testing.T) {
 	result := conformance.Check([]conformance.Repository{gatedRepository("project", []string{"required"}, nil)})
 

@@ -145,6 +145,30 @@ func TestRenderOrdersRowsByKindThenRepositoryThenPlaceThenName(t *testing.T) {
 	}
 }
 
+func TestRenderOrdersPullRequestsByNumberAndBranchesByName(t *testing.T) {
+	findings := []blocked.Finding{
+		finding(stuckRun, "o/a", "main", "ci"),
+		finding(stuckRun, "o/a", "#100", "ci"),
+		finding(stuckRun, "o/a", "feature", "ci"),
+		finding(stuckRun, "o/a", "#9", "ci"),
+		finding(stuckRun, "o/a", "#10", "ci"),
+		finding(stuckRun, "o/b", "#2", "ci"),
+		finding(stuckRun, "o/a", "#1", "ci"),
+	}
+	want := []string{"o/a | #1 ", "o/a | #9 ", "o/a | #10 ", "o/a | #100 ", "o/a | feature ", "o/a | main ", "o/b | #2 "}
+
+	rows := rowsOf(render(t, findings))
+
+	if len(rows) != len(want) {
+		t.Fatalf("got %d rows, want %d: %v", len(rows), len(want), rows)
+	}
+	for i := range rows {
+		if !strings.Contains(rows[i], want[i]) {
+			t.Errorf("row %d = %q, want it to hold %q", i, rows[i], want[i])
+		}
+	}
+}
+
 func TestRenderKeepsTheOrderOfFindingsThatSortEqually(t *testing.T) {
 	first := finding(stuckRun, "o/a", "main", "ci")
 	first.Who = "first"

@@ -650,6 +650,76 @@ func TestRunMakesNoChecksRequestsForSkippedRepositories(t *testing.T) {
 	}
 }
 
+func TestRunOnlyGateLeavesLicenceAndCommunityHealthFilesAloneWhenTheGateIsReported(t *testing.T) {
+	routes := organisationRoutes("someorg", repoJSON{name: "mit", licence: "MIT", root: []string{"CONTRIBUTING.md"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run("--owner", "someorg", "--only-gate")
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0; stdout: %s stderr: %s", code, h.stdout, h.stderr)
+	}
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", h.stdout)
+	}
+	if got, want := h.stderr.String(), "someorg: 1 repositories checked, 0 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	if got := h.github.Count(orgReposPath("someorg")); got != 1 {
+		t.Errorf("the organisation's repositories listed %d times, want 1", got)
+	}
+}
+
+func TestRunOnlyGateReportsAMissingGateAsTheOnlyViolation(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "mit", licence: "MIT", root: []string{"CONTRIBUTING.md"}, jobs: []string{"lint"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run("--only-gate")
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; stderr: %s", code, h.stderr)
+	}
+	want := "abrosimov/mit: unreported required check: required reported by no GitHub Actions job on the head of main" +
+		" or of its last merged pull request\n"
+	if got := h.stdout.String(); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 1 repositories checked, 1 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+func TestRunWithoutOnlyGateAppliesEveryRule(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "mit", licence: "MIT", root: []string{"CONTRIBUTING.md"}, jobs: []string{"lint"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run()
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; stderr: %s", code, h.stderr)
+	}
+	want := "abrosimov/mit: licence: MIT detected, Apache-2.0 required\n" +
+		"abrosimov/mit: unreported required check: required reported by no GitHub Actions job on the head of main" +
+		" or of its last merged pull request\n" +
+		"abrosimov/mit: community health override: CONTRIBUTING.md\n"
+	if got := h.stdout.String(); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 1 repositories checked, 3 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+func TestRunHelpListsTheOnlyGateFlag(t *testing.T) {
+	h := newHarness(t, "", nil)
+
+	code := h.run("--help")
+
+	if code != 0 || !strings.Contains(h.stderr.String(), "-only-gate") {
+		t.Errorf("exit code = %d, stderr = %q; want 0 and usage listing -only-gate", code, h.stderr)
+	}
+}
+
 func TestRunExitsTwoWhenViolationsCannotBeWritten(t *testing.T) {
 	h := newHarness(t, testToken, organisationRoutes(testOwner, repoJSON{name: "mit", licence: "MIT"}))
 	h.env.stdout = refusingWriter{}

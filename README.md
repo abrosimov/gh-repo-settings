@@ -11,7 +11,7 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 |---|---|
 | Merging | merge commit only, squash and rebase off; auto-merge on; head branch deleted after merge |
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
-| CI gate | on every repository whose entry declares `ci_gated = true` — only once its CI on pull requests reports `required` after jobs that do real work, with every action pinned — the check `required` from GitHub Actions must pass (`required_checks` names others for a repository whose CI does not expose it yet); not required to be up to date with the base |
+| CI gate | on every repository, without exception: the check `required` from GitHub Actions must pass (`required_checks` adds others a repository reports from a workflow of their own); not required to be up to date with the base. The plan stops while a repository's default branch carries no run of these checks (see [Gating every repository on CI](#gating-every-repository-on-ci)) |
 | Actions | on everywhere by default, switchable per owner or per repository (see below); all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Security | Dependabot alerts on (Renovate reads them), Dependabot security pull requests off (Renovate raises them); secret scanning and push protection on public repositories |
 | Renovate | on for every public repository and off for every other: the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which the baseline adds to a public repository and removes from any other. There is no switch, and an entry declaring `renovate_enabled` stops the plan |
@@ -46,7 +46,6 @@ aside. Add an entry with a visibility and merge:
 "new-service" = {
   visibility  = "private"
   description = "What it is for"
-  ci_gated    = true # optional, once its CI does real work
 }
 ```
 
@@ -57,8 +56,8 @@ template yet. Later changes to the template never reach repositories already gen
 
 Visibility, description, topics and `is_template` are presentation, set at creation only; later
 edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). The policy
-switches `actions_enabled` and `ci_gated` live in the entry and apply on every plan: they are
-changed here, never on GitHub. Renovate has no switch: it follows the visibility, so
+switch `actions_enabled` lives in the entry and applies on every plan: it is changed here, never
+on GitHub. The CI gate has no switch: every repository is gated. Renovate has no switch either: it follows the visibility, so
 `managed-by-renovate` is the one topic not to edit on GitHub, and declaring it in `topics` has no
 effect.
 
@@ -154,7 +153,9 @@ The state has no lock shared with CI, so `task apply` refuses to start unless:
 It pushes the state even when the apply fails part-way, because whatever it changed is recorded
 there.
 
-## Gating a repository on CI
+## Gating every repository on CI
+
+Every repository is gated, so every repository's CI must report the gate.
 
 1. Add a gate job to the repository's own CI workflow, named exactly `required`:
 
@@ -186,15 +187,17 @@ there.
    The workflow must run on every pull request: a `paths:` filter leaves pull requests outside
    those paths without the check, and they never merge.
 
-2. Once it is on the default branch, and the jobs in front of the gate do real work rather than
-   only lint the workflows, declare `ci_gated = true` in the repository's entry (with
-   `required_checks` when its CI reports other checks too). Every action the workflow uses must
-   be pinned to a full commit SHA first: with pinning enforced, a workflow that references an
-   action by tag never starts.
+   The workflow must also run on push to the default branch: that run is what the plan checks for.
+   Every action it uses must be pinned to a full commit SHA: with pinning enforced, a workflow that
+   references an action by tag never starts.
 
-Gating a repository whose CI does not report the checks blocks every merge, because they never
-report; gating one with nothing in front of the gate checks nothing. Repositories are therefore
-ungated by default.
+2. Declare `required_checks` in the repository's entry only when its CI reports other checks too;
+   `required` is always one of them.
+
+A check no workflow reports would block every merge. So `cmd/repo-conformance` stops the plan while
+the head of a repository's default branch, or failing that the head of its last merged pull
+request, carries no run of every check the repository requires, and names the repository and the
+missing check. A new repository from `repo-template` reports `required` from its first commit.
 
 ## Switching GitHub Actions on or off
 
@@ -203,8 +206,8 @@ ungated by default.
 - **One repository:** set `actions_enabled = true` or `false` in its entry and apply. The entry
   wins over the stack-wide switch.
 
-A `ci_gated` repository cannot have Actions off: the plan stops, because the required check would
-never report and every merge would block.
+No repository can have Actions off: every repository is gated, so the plan stops, because the
+required check would never report and every merge would block.
 
 `gh-repo-settings` keeps Actions on whatever the switch and its entry say: its own CI applies this
 configuration, so with Actions off there only a local apply could turn them back on.

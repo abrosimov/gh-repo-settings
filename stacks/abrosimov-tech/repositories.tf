@@ -19,13 +19,6 @@ locals {
   # it with actions_enabled in its entry below.
   actions_enabled = true
 
-  # Stack-wide default for the CI gate. A repository is gated only when its
-  # entry says so, and it says so only once its CI on pull requests reports
-  # required after jobs that do real work and every action it uses is
-  # pinned. A gate with nothing in front of it checks nothing, and a gate no
-  # workflow reports blocks every merge.
-  ci_gated = false
-
   # No template yet: whether this organisation's token may generate from a
   # template another owner holds is untested. Until then a created
   # repository starts empty, with an initial commit.
@@ -35,8 +28,9 @@ locals {
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics and is_template apply at creation only;
   # afterwards they are presentation and stay with GitHub. actions_enabled
-  # and ci_gated are policy and apply on every plan. Renovate is no entry's
-  # choice: it covers a repository exactly when it is public.
+  # is policy and applies on every plan. The CI gate is no entry's choice:
+  # every repository is gated. Renovate is no entry's choice either: it
+  # covers a repository exactly when it is public.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
@@ -44,8 +38,7 @@ locals {
   #     topics          = ["go"]    # optional
   #     is_template     = false     # optional
   #     actions_enabled = false     # optional: overrides the stack-wide switch
-  #     ci_gated        = true      # optional: overrides the stack-wide default
-  #     required_checks = ["CI"]    # optional: until the CI exposes required
+  #     required_checks = ["required", "required-x"] # optional: checks beyond required
   #   }
   declared_repositories = {}
 
@@ -78,7 +71,6 @@ locals {
         is_template     = try(repo.is_template, false)
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
         actions_enabled = try(repo.actions_enabled, local.actions_enabled)
-        ci_gated        = try(repo.ci_gated, local.ci_gated)
         required_checks = try(repo.required_checks, ["required"])
       },
     )
@@ -122,7 +114,6 @@ module "repo" {
   template       = each.value.template
 
   actions_enabled = each.value.actions_enabled
-  ci_gated        = each.value.ci_gated
   required_checks = each.value.required_checks
 }
 

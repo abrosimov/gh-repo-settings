@@ -53,12 +53,6 @@ variable "topics" {
   nullable    = false
 }
 
-variable "ci_gated" {
-  description = "Whether required_checks must pass on the default branch. The stacks default it to false: a repository declares true only once its CI on pull requests reports the checks after jobs that do real work, otherwise every merge blocks or passes on an empty gate. The checks come from jobs of the repository's own CI workflow, not of a called (reusable) workflow: see required_checks."
-  type        = bool
-  default     = false
-}
-
 variable "actions_push_bypass" {
   description = "Whether the repository's own workflows may push to the default branch past the baseline. A deploy key with write access bypasses the ruleset, and the workflows push with it from the DEFAULT_BRANCH_PUSH_KEY Actions secret; OpenTofu creates both. A push with it bypasses every rule, signed commits included, and, unlike a GITHUB_TOKEN push, starts workflow runs. Every workflow there reaches the branch through a reviewed pull request first, so this trusts them with what they do after a merge."
   type        = bool
@@ -90,12 +84,12 @@ variable "sha_pinning_required" {
 }
 
 variable "required_checks" {
-  description = "Check names, reported by GitHub Actions, that must pass on a gated repository. The convention is the single gate job required, defined in the repository's own CI workflow, never in a called (reusable) workflow, because a job of a called workflow is not guaranteed to report its check under its own job name. The gate runs with if: always(), because a skipped required check does not block a merge; where jobs are selected from the change, it accepts a skipped job only when the job was not selected to run. Another list is for a repository whose CI does not expose required yet."
+  description = "Check names, reported by GitHub Actions, that must pass on the default branch of every repository. The single gate job required is always among them, defined in the repository's own CI workflow, never in a called (reusable) workflow, because a job of a called workflow is not guaranteed to report its check under its own job name. The gate runs with if: always(), because a skipped required check does not block a merge; where jobs are selected from the change, it accepts a skipped job only when the job was not selected to run. Other names are for checks a repository reports from a workflow of their own."
   type        = list(string)
   default     = ["required"]
 
   validation {
-    condition     = length(var.required_checks) > 0
-    error_message = "required_checks must name at least one job: an empty list would gate on nothing."
+    condition     = contains(var.required_checks, "required")
+    error_message = "required_checks must include required: it is the one gate every repository's CI reports."
   }
 }

@@ -170,8 +170,8 @@ jobs:
     uses: abrosimov/.github/.github/workflows/gitleaks.yml@d00fc2911ea866abe9d2073283bfc60f4af4d624 # master
 
   # The one check the baseline ruleset requires, in this repository and in
-  # every other one declared ci_gated: it stands for all the jobs above. A job
-  # skipped on purpose (plan on a push) does not fail it.
+  # every other one: it stands for all the jobs above. A job skipped on
+  # purpose (plan on a push) does not fail it.
   required:
     name: required
     if: always()

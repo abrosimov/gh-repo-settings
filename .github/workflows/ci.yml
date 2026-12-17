@@ -168,8 +168,7 @@ jobs:
           esac
           export GITHUB_TOKEN
           go build -o "$RUNNER_TEMP/repo-conformance" ./cmd/repo-conformance
-          # shellcheck disable=SC2086 # WHY: an empty scope must vanish, not become an empty argument
-          "$RUNNER_TEMP/repo-conformance" --owner "$OWNER" $scope
+          "$RUNNER_TEMP/repo-conformance" --owner "$OWNER" ${scope:+"$scope"}
 
   # Scans the commits this change adds for secrets.
   gitleaks:

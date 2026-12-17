@@ -1,8 +1,7 @@
 // Package blocked finds pipelines that are blocked rather than red: a pull request waiting on a required
 // check no workflow reports, a check or a workflow run that stays queued or pending, a workflow that never
-// started, and a pull request whose checks all pass that a rule still holds back. A running check is not
-// a blocked one. A red check or run is
-// not a blocked one and is never reported.
+// started, and a pull request whose checks all pass that a rule still holds back. A running or red check
+// or run is not blocked and is never reported.
 package blocked
 
 import (
@@ -149,7 +148,7 @@ func compareFindings(a, b *Finding) int {
 	)
 }
 
-// comparePlaces orders pull requests by number, so #9 comes before #10, and branches by name.
+// comparePlaces orders pull requests by number and branches by name.
 func comparePlaces(a, b string) int {
 	numberA, pullA := pullNumber(a)
 	numberB, pullB := pullNumber(b)

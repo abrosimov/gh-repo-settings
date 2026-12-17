@@ -32,7 +32,8 @@ GitHub gains or loses Renovate on the next apply. Every other topic stays with G
   and its Actions policy.
 - `repo-template` (a repository of `abrosimov`) — the template new repositories are generated from.
 - `cmd/tofu-sshagent-key` — the key provider OpenTofu runs to encrypt and decrypt state.
-- `cmd/repo-conformance` — the check of each repository's licence and community health files.
+- `cmd/repo-conformance` — the check of each repository's licence, community health files and gate.
+- `cmd/blocked-pipelines` — the report of pipelines that are blocked rather than red.
 - `encryption/recipients.json` — the state key wrapped once per enrolled SSH key. Public by design.
 - `stacks/abrosimov/delivery.tf` — this repository's CI/CD environments and the state branch rule.
 - branch `tofu-state` — the encrypted state files.
@@ -88,10 +89,36 @@ There are no exceptions per repository. The check prints one line per repository
 and exits 1 when any exists, or 2 when it cannot read GitHub. The `plan` job runs it for
 `abrosimov`, so pull requests and the daily run fail on drift; locally, run `task conformance`.
 
+The same run checks the gate: every check the default branch requires — `required` and any other
+context of its ruleset — must have a GitHub Actions job on the head of the default branch, or
+failing that on the head of its last merged pull request, whatever that job's result. The check
+reads workflow jobs rather than check runs, because a fine-grained token cannot read the check runs
+of a private repository; a job reports a check run of its own name.
+
 The check reads the REST API with the token in `GITHUB_TOKEN`, retrying a request that fails with
 502, 503, 504 or a network error. For a user the token must be that user's own, since GitHub lists
 a user's private repositories only to the user; a fine-grained token needs read access to
-Metadata and Contents.
+Metadata, Contents, Actions and Pull requests. A request refused for a missing permission exits 2
+and names the permission.
+
+## Blocked pipelines
+
+The `blocked-pipelines` workflow runs every three hours, and on demand, for both owners. It lists
+pipelines that are blocked rather than red, each with the repository, the place (pull request or
+branch, check or workflow, link), who (the pull request's author or the run's triggering actor)
+and since when:
+
+| Kind | Means |
+|---|---|
+| missing required check | an open pull request whose head has no job for a check its base branch requires |
+| stuck check | a required job of an open pull request queued or in progress for longer than the grace period |
+| stuck run | a workflow run queued, waiting, pending, requested or awaiting approval for longer than the grace period |
+| workflow never started | a run that ended in `startup_failure` within the last day, such as one using an action by tag |
+| blocked by a rule | an open pull request with every required check passing that GitHub still reports as blocked, such as one with unsigned commits |
+
+Drafts and red checks are left out: a failing check is its pull request's own business. The grace
+period is one hour. The table lands in the run's summary; a run that finds anything fails, which
+GitHub reports by mail. Locally, run `task blocked [OWNER=abrosimov-tech]`.
 
 ## How changes ship
 
@@ -108,8 +135,8 @@ Secrets live in two environments of this repository and are set with `gh secret 
 | Secret | `plan` | `apply` |
 |---|---|---|
 | `CI_SSH_KEY` | the CI ed25519 private key, enrolled as a state-key recipient | same |
-| `GH_TOKEN_ABROSIMOV` | fine-grained token for `abrosimov`, read-only | same owner, read and write |
-| `GH_TOKEN_ABROSIMOV_TECH` | fine-grained token for `abrosimov-tech`, read-only | same owner, read and write |
+| `GH_TOKEN_ABROSIMOV` | fine-grained token for `abrosimov`, read-only, including Actions and Pull requests | same owner, read and write |
+| `GH_TOKEN_ABROSIMOV_TECH` | fine-grained token for `abrosimov-tech`, read-only, including Actions and Pull requests | same owner, read and write |
 
 `apply` is reachable from `master` only; `plan` runs for pull requests from this repository, never
 from forks. The environments themselves are managed in `stacks/abrosimov/delivery.tf`; their secret
@@ -140,7 +167,8 @@ policy, which need the `admin:org` scope: `gh auth refresh -h github.com -s admi
 | `task state:pull`, `task state:push` | brings the state up to date; commits and pushes it after a state edit |
 | `task check` | the checks CI runs: `tofu fmt -check`, `go vet`, `go test`, golangci-lint, `tofu validate` |
 | `task fmt` | formats OpenTofu and Go sources |
-| `task conformance` | checks every repository of `abrosimov` against the [licence and community health rules](#licence-and-community-health-files) |
+| `task conformance` | checks every repository of `abrosimov` against the [licence and community health rules](#licence-and-community-health-files) and the gate |
+| `task blocked [OWNER=abrosimov-tech]` | lists the [blocked pipelines](#blocked-pipelines) of one owner |
 | `task key:list`, `key:enroll`, `key:revoke FINGERPRINT=…`, `key:init` | state-key recipients, see [State encryption](#state-encryption) |
 
 The state has no lock shared with CI, so `task apply` refuses to start unless:
@@ -197,7 +225,8 @@ Every repository is gated, so every repository's CI must report the gate.
 A check no workflow reports would block every merge. So `cmd/repo-conformance` stops the plan while
 the head of a repository's default branch, or failing that the head of its last merged pull
 request, carries no run of every check the repository requires, and names the repository and the
-missing check. A new repository from `repo-template` reports `required` from its first commit.
+missing check. A new repository from `repo-template` reports `required` from its first commit, and
+its CI can be started by hand on `master` to give the head a run again.
 
 ## Switching GitHub Actions on or off
 

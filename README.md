@@ -86,7 +86,8 @@ rules for every repository of `abrosimov` that is neither a fork, archived nor e
 
 There are no exceptions per repository. The check prints one line per repository and broken rule
 and exits 1 when any exists, or 2 when it cannot read GitHub. The `plan` job runs it for
-`abrosimov`, so pull requests and the daily run fail on drift; locally, run `task conformance`.
+`abrosimov`, and for `abrosimov-tech` with `--only-gate`, which checks the gate rule below alone,
+so pull requests and the daily run fail on drift; locally, run `task conformance`.
 
 The same run checks the gate: every check the default branch requires — `required` and any other
 context of its ruleset — must have a GitHub Actions job on the head of the default branch, or

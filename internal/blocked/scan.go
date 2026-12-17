@@ -29,6 +29,14 @@ type Result struct {
 	Scanned  int
 }
 
+// repoScan is what the open pull requests of a repository tell the scan of its runs: the heads they
+// point at, and the runs whose waiting jobs are already reported as stuck checks.
+type repoScan struct {
+	repo      *github.Repository
+	openHeads map[string]bool
+	stuckRuns map[int64]bool
+}
+
 type pullScan struct {
 	repo   *github.Repository
 	pull   *github.PullRequest
@@ -52,11 +60,12 @@ func (s *Scanner) Scan(ctx context.Context, owner string) (Result, error) {
 			continue
 		}
 		result.Scanned++
-		runs, err := s.runFindings(ctx, repo)
+		scan := repoScan{repo: repo, openHeads: map[string]bool{}, stuckRuns: map[int64]bool{}}
+		pulls, err := s.pullFindings(ctx, &scan)
 		if err != nil {
 			return Result{}, err
 		}
-		pulls, err := s.pullFindings(ctx, repo)
+		runs, err := s.runFindings(ctx, &scan)
 		if err != nil {
 			return Result{}, err
 		}
@@ -65,7 +74,8 @@ func (s *Scanner) Scan(ctx context.Context, owner string) (Result, error) {
 	return result, nil
 }
 
-func (s *Scanner) runFindings(ctx context.Context, repo *github.Repository) ([]Finding, error) {
+func (s *Scanner) runFindings(ctx context.Context, scan *repoScan) ([]Finding, error) {
+	repo := scan.repo
 	var findings []Finding
 	seen := map[int64]bool{}
 	for _, status := range stuckRunStatuses {
@@ -74,10 +84,16 @@ func (s *Scanner) runFindings(ctx context.Context, repo *github.Repository) ([]F
 			return nil, err
 		}
 		for i := range runs {
-			if !seen[runs[i].ID] && s.pastGrace(runs[i].CreatedAt) {
-				seen[runs[i].ID] = true
-				findings = append(findings, runFinding(KindStuckRun, repo, &runs[i]))
+			run := &runs[i]
+			if seen[run.ID] || scan.stuckRuns[run.ID] || !s.pastGrace(run.CreatedAt) {
+				continue
 			}
+			// An approval nobody gives outlives its pull request; only an open one still waits for it.
+			if status == statusActionRequired && !scan.openHeads[run.HeadSHA] {
+				continue
+			}
+			seen[run.ID] = true
+			findings = append(findings, runFinding(KindStuckRun, repo, run))
 		}
 	}
 	since := s.opts.Now.Add(-s.opts.Lookback)
@@ -106,7 +122,8 @@ func runFinding(kind Kind, repo *github.Repository, run *github.WorkflowRun) Fin
 	}
 }
 
-func (s *Scanner) pullFindings(ctx context.Context, repo *github.Repository) ([]Finding, error) {
+func (s *Scanner) pullFindings(ctx context.Context, scan *repoScan) ([]Finding, error) {
+	repo := scan.repo
 	pulls, err := s.api.OpenPulls(ctx, repo.Owner.Login, repo.Name)
 	if err != nil {
 		return nil, err
@@ -114,6 +131,7 @@ func (s *Scanner) pullFindings(ctx context.Context, repo *github.Repository) ([]
 	requiredByBase := map[string][]string{}
 	var findings []Finding
 	for i := range pulls {
+		scan.openHeads[pulls[i].Head.SHA] = true
 		if pulls[i].Draft {
 			continue
 		}
@@ -125,7 +143,7 @@ func (s *Scanner) pullFindings(ctx context.Context, repo *github.Repository) ([]
 			}
 			requiredByBase[base] = required
 		}
-		found, err := s.pullFinding(ctx, repo, &pulls[i], required)
+		found, err := s.pullFinding(ctx, scan, &pulls[i], required)
 		if err != nil {
 			return nil, err
 		}
@@ -135,14 +153,15 @@ func (s *Scanner) pullFindings(ctx context.Context, repo *github.Repository) ([]
 }
 
 func (s *Scanner) pullFinding(
-	ctx context.Context, repo *github.Repository, pull *github.PullRequest, required []string,
+	ctx context.Context, repoScan *repoScan, pull *github.PullRequest, required []string,
 ) ([]Finding, error) {
+	repo := repoScan.repo
 	jobs, err := s.api.CommitJobs(ctx, repo.Owner.Login, repo.Name, pull.Head.SHA)
 	if err != nil {
 		return nil, err
 	}
 	scan := pullScan{repo: repo, pull: pull, checks: assess(required, jobs)}
-	findings := s.stuckChecks(&scan)
+	findings := s.stuckChecks(&scan, repoScan.stuckRuns)
 	passed := allPassed(scan.checks)
 	if !passed && !anyMissing(scan.checks) {
 		return findings, nil
@@ -167,14 +186,16 @@ func (s *Scanner) pullFinding(
 	return findings, nil
 }
 
-func (s *Scanner) stuckChecks(scan *pullScan) []Finding {
+// stuckChecks reports the required checks waiting past the grace period and records their runs in stuckRuns.
+func (s *Scanner) stuckChecks(scan *pullScan, stuckRuns map[int64]bool) []Finding {
 	var findings []Finding
 	for i := range scan.checks {
 		check := &scan.checks[i]
-		if check.state != checkPending {
+		if check.state != checkWaiting {
 			continue
 		}
 		if since := jobSince(check.job); s.pastGrace(since) {
+			stuckRuns[check.job.RunID] = true
 			findings = append(findings, scan.finding(KindStuckCheck, check.name, check.job.HTMLURL, since))
 		}
 	}
@@ -196,7 +217,7 @@ func (p *pullScan) finding(kind Kind, name, link string, since time.Time) Findin
 		Since:      since,
 		Kind:       kind,
 		Repository: p.repo.FullName(),
-		Place:      "#" + strconv.Itoa(p.pull.Number),
+		Place:      pullPrefix + strconv.Itoa(p.pull.Number),
 		Name:       name,
 		Link:       link,
 		Who:        p.pull.User.Login,

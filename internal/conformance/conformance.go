@@ -15,6 +15,9 @@ const (
 
 	// DefaultsRepository is the repository GitHub takes default community health files from.
 	DefaultsRepository = ".github"
+
+	// GateCheck is the check the baseline ruleset requires on the default branch of every repository.
+	GateCheck = "required"
 )
 
 const (
@@ -85,7 +88,17 @@ func (v *Violation) String() string {
 	return v.Repository + ": " + string(v.Rule) + ": " + v.Detail
 }
 
+// Check applies every rule.
 func Check(repositories []Repository) Result {
+	return check(repositories, allViolations)
+}
+
+// CheckGate applies only the rule that a GitHub Actions job reports every required check.
+func CheckGate(repositories []Repository) Result {
+	return check(repositories, gateViolations)
+}
+
+func check(repositories []Repository, rules func(repo *Repository, fullName string) []Violation) Result {
 	var result Result
 	for i := range repositories {
 		repo := &repositories[i]
@@ -93,29 +106,39 @@ func Check(repositories []Repository) Result {
 			continue
 		}
 		result.Checked++
-		fullName := repo.Owner + "/" + repo.Name
-		if detail, ok := licenceViolation(repo.Licence); !ok {
-			result.Violations = append(result.Violations, Violation{Repository: fullName, Rule: RuleLicence, Detail: detail})
-		}
-		if missing := missingChecks(repo.RequiredChecks, repo.ReportedChecks); len(missing) > 0 {
-			result.Violations = append(result.Violations, Violation{
-				Repository: fullName, Rule: RuleUnreportedChecks,
-				Detail: strings.Join(missing, ", ") + " reported by no GitHub Actions job on the head of " + repo.DefaultBranch +
-					" or of its last merged pull request",
-			})
-		}
-		if repo.Name == DefaultsRepository {
-			continue
-		}
-		if paths := overridePaths(repo); len(paths) > 0 {
-			result.Violations = append(result.Violations,
-				Violation{Repository: fullName, Rule: RuleOverrides, Detail: strings.Join(paths, ", ")})
-		}
+		result.Violations = append(result.Violations, rules(repo, repo.Owner+"/"+repo.Name)...)
 	}
 	slices.SortStableFunc(result.Violations, func(a, b Violation) int {
 		return cmp.Compare(a.Repository, b.Repository)
 	})
 	return result
+}
+
+func allViolations(repo *Repository, fullName string) []Violation {
+	var violations []Violation
+	if detail, ok := licenceViolation(repo.Licence); !ok {
+		violations = append(violations, Violation{Repository: fullName, Rule: RuleLicence, Detail: detail})
+	}
+	violations = append(violations, gateViolations(repo, fullName)...)
+	if repo.Name == DefaultsRepository {
+		return violations
+	}
+	if paths := overridePaths(repo); len(paths) > 0 {
+		violations = append(violations, Violation{Repository: fullName, Rule: RuleOverrides, Detail: strings.Join(paths, ", ")})
+	}
+	return violations
+}
+
+func gateViolations(repo *Repository, fullName string) []Violation {
+	missing := missingChecks(repo.RequiredChecks, repo.ReportedChecks)
+	if len(missing) == 0 {
+		return nil
+	}
+	return []Violation{{
+		Repository: fullName, Rule: RuleUnreportedChecks,
+		Detail: strings.Join(missing, ", ") + " reported by no GitHub Actions job on the head of " + repo.DefaultBranch +
+			" or of its last merged pull request",
+	}}
 }
 
 func licenceViolation(licence string) (string, bool) {

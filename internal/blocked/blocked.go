@@ -1,12 +1,15 @@
 // Package blocked finds pipelines that are blocked rather than red: a pull request waiting on a required
 // check no workflow reports, a check or a workflow run that stays queued or pending, a workflow that never
-// started, and a pull request whose checks all pass that a rule still holds back. A red check or run is
+// started, and a pull request whose checks all pass that a rule still holds back. A running check is not
+// a blocked one. A red check or run is
 // not a blocked one and is never reported.
 package blocked
 
 import (
 	"cmp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/abrosimov/gh-repo-settings/internal/github"
@@ -29,15 +32,21 @@ const (
 	statusWaiting            = "waiting"
 	statusPending            = "pending"
 	statusRequested          = "requested"
+	statusInProgress         = "in_progress"
+
+	// A run waiting for a maintainer to approve a fork's pull request; it never times out.
+	statusActionRequired = "action_required"
+
+	pullPrefix = "#"
 )
 
 var (
 	kindOrder = []Kind{KindMissingCheck, KindStuckCheck, KindStuckRun, KindNeverStarted, KindBlockedByRule}
 
-	pendingJobStatuses = []string{statusQueued, "in_progress", statusWaiting, statusPending, statusRequested}
+	// The statuses of a job or a run that waits to start; a running one is not blocked.
+	waitingStatuses = []string{statusQueued, statusWaiting, statusPending, statusRequested}
 
-	// The run statuses GitHub filters by that mean a run is waiting to start.
-	stuckRunStatuses = []string{statusQueued, statusWaiting, statusPending, statusRequested, "action_required"}
+	stuckRunStatuses = append(slices.Clone(waitingStatuses), statusActionRequired)
 
 	passingConclusions = []string{"success", "neutral", "skipped"}
 )
@@ -59,7 +68,8 @@ type checkState int
 const (
 	checkPassed checkState = iota
 	checkMissing
-	checkPending
+	checkWaiting
+	checkRunning
 	checkRed
 )
 
@@ -93,8 +103,10 @@ func later(a, b *github.Job) bool {
 
 func jobState(job *github.Job) checkState {
 	switch {
-	case slices.Contains(pendingJobStatuses, job.Status):
-		return checkPending
+	case slices.Contains(waitingStatuses, job.Status):
+		return checkWaiting
+	case job.Status == statusInProgress:
+		return checkRunning
 	case job.Status == statusCompleted && slices.Contains(passingConclusions, job.Conclusion):
 		return checkPassed
 	default:
@@ -132,7 +144,26 @@ func compareFindings(a, b *Finding) int {
 	return cmp.Or(
 		cmp.Compare(slices.Index(kindOrder, a.Kind), slices.Index(kindOrder, b.Kind)),
 		cmp.Compare(a.Repository, b.Repository),
-		cmp.Compare(a.Place, b.Place),
+		comparePlaces(a.Place, b.Place),
 		cmp.Compare(a.Name, b.Name),
 	)
+}
+
+// comparePlaces orders pull requests by number, so #9 comes before #10, and branches by name.
+func comparePlaces(a, b string) int {
+	numberA, pullA := pullNumber(a)
+	numberB, pullB := pullNumber(b)
+	if pullA && pullB {
+		return cmp.Compare(numberA, numberB)
+	}
+	return cmp.Compare(a, b)
+}
+
+func pullNumber(place string) (int, bool) {
+	digits, found := strings.CutPrefix(place, pullPrefix)
+	if !found {
+		return 0, false
+	}
+	number, err := strconv.Atoi(digits)
+	return number, err == nil
 }

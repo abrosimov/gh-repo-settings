@@ -53,7 +53,9 @@ func run(ctx context.Context, args []string, env *environment) int {
 	flags := flag.NewFlagSet(programName, flag.ContinueOnError)
 	flags.SetOutput(env.stderr)
 	flags.Usage = func() { usage(flags) }
-	owner := flags.String("owner", defaultOwner, "GitHub user whose repositories are checked")
+	owner := flags.String("owner", defaultOwner, "GitHub user or organisation whose repositories are checked")
+	onlyGate := flags.Bool("only-gate", false,
+		"check only that a GitHub Actions job reports every required check, not the licence or community health files")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitConforms
@@ -75,7 +77,11 @@ func run(ctx context.Context, args []string, env *environment) int {
 		return fail(env.stderr, err)
 	}
 
-	result := conformance.Check(repositories)
+	check := conformance.Check
+	if *onlyGate {
+		check = conformance.CheckGate
+	}
+	result := check(repositories)
 	for i := range result.Violations {
 		if _, err := fmt.Fprintln(env.stdout, result.Violations[i].String()); err != nil {
 			return fail(env.stderr, fmt.Errorf("writing violations: %w", err))
@@ -90,12 +96,12 @@ func run(ctx context.Context, args []string, env *environment) int {
 }
 
 func usage(flags *flag.FlagSet) {
-	text := "Usage: " + programName + " [--owner LOGIN]\n\n" +
+	text := "Usage: " + programName + " [--owner LOGIN] [--only-gate]\n\n" +
 		"Fails when a non-fork, non-archived repository of the owner is not licensed under " + conformance.RequiredLicence + "\n" +
 		"or carries community health files of its own instead of the defaults from its " + conformance.DefaultsRepository +
 		" repository,\n" +
 		"or when no GitHub Actions job reports a check its default branch requires, on the head of that branch\n" +
-		"or of its last merged pull request.\n" +
+		"or of its last merged pull request. With --only-gate, only the last of these.\n" +
 		"Reads GitHub with the token in GITHUB_TOKEN, which needs read access to Metadata, Contents, Actions\n" +
 		"and Pull requests. Exits 1 on a violation, 2 on an error.\n\nFlags:\n"
 	if _, err := io.WriteString(flags.Output(), text); err != nil {

@@ -10,9 +10,6 @@ import (
 )
 
 const (
-	// BaselineCheck is the check the baseline ruleset requires on the default branch of every repository.
-	BaselineCheck = "required"
-
 	PermissionActions      = "Actions"
 	PermissionContents     = "Contents"
 	PermissionMetadata     = "Metadata"
@@ -31,6 +28,7 @@ type Job struct {
 	Conclusion string    `json:"conclusion"`
 	HTMLURL    string    `json:"html_url"`
 	ID         int64     `json:"id"`
+	RunID      int64     `json:"run_id"`
 }
 
 type WorkflowRun struct {
@@ -75,14 +73,14 @@ type gitCommit struct {
 	} `json:"committer"`
 }
 
-// RequiredChecks returns BaselineCheck and every check the rulesets on the branch require, sorted.
+// RequiredChecks returns every check the rulesets on the branch require, sorted, each once.
 func (c *Client) RequiredChecks(ctx context.Context, owner, repo, branch string) ([]string, error) {
 	path := RepositoryPath(owner, repo) + "/rules/branches/" + EscapeRef(branch) + "?" + queryPerPage + "=" + pageSize
 	rules, err := List[branchRule](ctx, c, path, "the rules of "+branch+" in "+owner+"/"+repo)
 	if err != nil {
 		return nil, RequirePermission(err, PermissionMetadata)
 	}
-	checks := []string{BaselineCheck}
+	var checks []string
 	for i := range rules {
 		if rules[i].Type != ruleRequiredStatusChecks {
 			continue

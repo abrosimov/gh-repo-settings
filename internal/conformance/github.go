@@ -84,13 +84,24 @@ func (c *GitHubClient) toRepository(ctx context.Context, owner string, listed *g
 	if repo.Docs, err = c.subtree(ctx, &repo, root, "docs"); err != nil {
 		return Repository{}, err
 	}
-	if repo.RequiredChecks, err = c.api.RequiredChecks(ctx, owner, repo.Name, repo.DefaultBranch); err != nil {
+	if repo.RequiredChecks, err = c.requiredChecks(ctx, &repo); err != nil {
 		return Repository{}, err
 	}
 	if repo.ReportedChecks, err = c.reportedChecks(ctx, &repo); err != nil {
 		return Repository{}, err
 	}
 	return repo, nil
+}
+
+// The gate counts even where the ruleset does not list it yet, as before the apply that adds it.
+func (c *GitHubClient) requiredChecks(ctx context.Context, repo *Repository) ([]string, error) {
+	listed, err := c.api.RequiredChecks(ctx, repo.Owner, repo.Name, repo.DefaultBranch)
+	if err != nil {
+		return nil, err
+	}
+	checks := append([]string{GateCheck}, listed...)
+	slices.Sort(checks)
+	return slices.Compact(checks), nil
 }
 
 // reportedChecks names the checks a GitHub Actions job reports on the head of the default branch and,

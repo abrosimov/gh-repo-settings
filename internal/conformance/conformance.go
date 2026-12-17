@@ -1,6 +1,7 @@
-// Package conformance checks the repository files OpenTofu cannot enforce: every repository of an owner is
-// licensed under Apache-2.0 and carries no community health files of its own, so the defaults from the
-// owner's .github repository apply.
+// Package conformance checks what OpenTofu cannot enforce: every repository of an owner is licensed under
+// Apache-2.0, carries no community health files of its own, so the defaults from the owner's .github
+// repository apply, and has a GitHub Actions workflow reporting every check its default branch requires,
+// without which no pull request could merge.
 package conformance
 
 import (
@@ -17,8 +18,9 @@ const (
 )
 
 const (
-	RuleLicence   Rule = "licence"
-	RuleOverrides Rule = "community health override"
+	RuleLicence          Rule = "licence"
+	RuleOverrides        Rule = "community health override"
+	RuleUnreportedChecks Rule = "unreported required check"
 )
 
 var (
@@ -47,16 +49,21 @@ type Entry struct {
 }
 
 // Repository is what the rules read of a repository's default branch. Licence is empty when GitHub detects none.
+// ReportedChecks names the checks GitHub Actions jobs report on the head of the default branch or of the
+// last merged pull request.
 type Repository struct {
-	Owner     string
-	Name      string
-	Licence   string
-	Root      []Entry
-	DotGitHub []Entry
-	Docs      []Entry
-	Fork      bool
-	Archived  bool
-	Empty     bool
+	Owner          string
+	Name           string
+	DefaultBranch  string
+	Licence        string
+	Root           []Entry
+	DotGitHub      []Entry
+	Docs           []Entry
+	RequiredChecks []string
+	ReportedChecks []string
+	Fork           bool
+	Archived       bool
+	Empty          bool
 }
 
 type Violation struct {
@@ -90,6 +97,13 @@ func Check(repositories []Repository) Result {
 		if detail, ok := licenceViolation(repo.Licence); !ok {
 			result.Violations = append(result.Violations, Violation{Repository: fullName, Rule: RuleLicence, Detail: detail})
 		}
+		if missing := missingChecks(repo.RequiredChecks, repo.ReportedChecks); len(missing) > 0 {
+			result.Violations = append(result.Violations, Violation{
+				Repository: fullName, Rule: RuleUnreportedChecks,
+				Detail: strings.Join(missing, ", ") + " reported by no GitHub Actions job on the head of " + repo.DefaultBranch +
+					" or of its last merged pull request",
+			})
+		}
 		if repo.Name == DefaultsRepository {
 			continue
 		}
@@ -113,6 +127,16 @@ func licenceViolation(licence string) (string, bool) {
 	default:
 		return licence + " detected, " + RequiredLicence + " required", false
 	}
+}
+
+func missingChecks(required, reported []string) []string {
+	var missing []string
+	for _, check := range required {
+		if !slices.Contains(reported, check) {
+			missing = append(missing, check)
+		}
+	}
+	return missing
 }
 
 func overridePaths(repo *Repository) []string {

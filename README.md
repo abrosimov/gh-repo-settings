@@ -12,7 +12,7 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 | Merging | merge commit only, squash and rebase off; auto-merge on; head branch deleted after merge |
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
 | CI gate | on every repository, without exception: the check `required` from GitHub Actions must pass (`required_checks` adds others a repository reports from a workflow of their own); not required to be up to date with the base. The plan stops while a repository's default branch carries no run of these checks (see [Gating every repository on CI](#gating-every-repository-on-ci)) |
-| Actions | on everywhere by default, switchable per owner or per repository (see below); all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
+| Actions | on everywhere, with no switch, since every repository is gated on its CI; all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Security | Dependabot alerts on (Renovate reads them), Dependabot security pull requests off (Renovate raises them); secret scanning and push protection on public repositories |
 | Renovate | on for every public repository and off for every other: the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which the baseline adds to a public repository and removes from any other. There is no switch, and an entry declaring `renovate_enabled` stops the plan |
 
@@ -56,11 +56,10 @@ In `abrosimov` it is generated from `repo-template`: a pinned Renovate preset, C
 template yet. Later changes to the template never reach repositories already generated from it.
 
 Visibility, description, topics and `is_template` are presentation, set at creation only; later
-edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). The policy
-switch `actions_enabled` lives in the entry and applies on every plan: it is changed here, never
-on GitHub. The CI gate has no switch: every repository is gated. Renovate has no switch either: it follows the visibility, so
-`managed-by-renovate` is the one topic not to edit on GitHub, and declaring it in `topics` has no
-effect.
+edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). GitHub Actions
+and the CI gate have no switch: every repository has both. Renovate has no switch either: it
+follows the visibility, so `managed-by-renovate` is the one topic not to edit on GitHub, and
+declaring it in `topics` has no effect.
 
 The list and GitHub must agree. A repository created by hand on GitHub stops every plan until it has
 an entry — the plan names it — and the daily scheduled plan on `master` fails until then, which
@@ -227,19 +226,6 @@ the head of a repository's default branch, or failing that the head of its last 
 request, carries no run of every check the repository requires, and names the repository and the
 missing check. A new repository from `repo-template` reports `required` from its first commit, and
 its CI can be started by hand on `master` to give the head a run again.
-
-## Switching GitHub Actions on or off
-
-- **Every repository of an owner:** set `actions_enabled` in `stacks/<owner>/repositories.tf` and
-  apply.
-- **One repository:** set `actions_enabled = true` or `false` in its entry and apply. The entry
-  wins over the stack-wide switch.
-
-No repository can have Actions off: every repository is gated, so the plan stops, because the
-required check would never report and every merge would block.
-
-`gh-repo-settings` keeps Actions on whatever the switch and its entry say: its own CI applies this
-configuration, so with Actions off there only a local apply could turn them back on.
 
 ## State encryption
 

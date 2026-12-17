@@ -1,11 +1,7 @@
 name: blocked-pipelines
 
-# Reports pipelines that are blocked rather than red, in every repository of
-# both owners: a pull request waiting on a required check no workflow
-# reports, a check or run stuck in a queue, a workflow that never started,
-# a green pull request a rule still holds back. A red check is its own
-# owner's business and is not reported. Each run's summary holds the table;
-# a run that finds anything fails, and GitHub mails the failure.
+# Pipelines of both owners that are blocked rather than red, in the run's
+# summary; a run that finds any fails, and GitHub mails the failure.
 on:
   schedule:
     - cron: "23 */3 * * *"
@@ -39,10 +35,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Chosen in the shell rather than with `a && x || y`, which would hand
-      # one owner's token to the other's run whenever x is empty. Built
-      # rather than run with go run, which turns every non-zero exit into 1
-      # and so hides whether the report found something or failed to read.
+      # The token is chosen in the shell, as in ci.yml. Built rather than run
+      # with go run, which turns exit 2 (a read error) into 1 (found some).
       - name: Report
         env:
           TOKEN_ABROSIMOV: ${{ secrets.GH_TOKEN_ABROSIMOV }}
@@ -63,7 +57,11 @@ jobs:
           "$RUNNER_TEMP/blocked-pipelines" --owner "$OWNER" > "$RUNNER_TEMP/report.md" || status=$?
           {
             echo "## Blocked pipelines: $OWNER"
-            cat "$RUNNER_TEMP/report.md"
+            if [ "$status" -gt 1 ]; then
+              echo "The report could not be produced: see this step's log."
+            else
+              cat "$RUNNER_TEMP/report.md"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/report.md"
           exit "$status"

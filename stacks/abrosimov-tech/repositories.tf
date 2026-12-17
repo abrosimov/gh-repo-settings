@@ -15,10 +15,6 @@ data "github_repository" "owned" {
 }
 
 locals {
-  # Stack-wide switch for GitHub Actions. One repository is switched against
-  # it with actions_enabled in its entry below.
-  actions_enabled = true
-
   # No template yet: whether this organisation's token may generate from a
   # template another owner holds is untested. Until then a created
   # repository starts empty, with an initial commit.
@@ -27,17 +23,16 @@ locals {
   # Every repository of this owner, forks aside. A repository on GitHub but
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics and is_template apply at creation only;
-  # afterwards they are presentation and stay with GitHub. actions_enabled
-  # is policy and applies on every plan. The CI gate is no entry's choice:
-  # every repository is gated. Renovate is no entry's choice either: it
-  # covers a repository exactly when it is public.
+  # afterwards they are presentation and stay with GitHub. GitHub Actions
+  # and the CI gate are no entry's choice: every repository has both.
+  # Renovate is no entry's choice either: it covers a repository exactly
+  # when it is public.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
   #     description     = "…"
   #     topics          = ["go"]    # optional
   #     is_template     = false     # optional
-  #     actions_enabled = false     # optional: overrides the stack-wide switch
   #     required_checks = ["required", "required-x"] # optional: checks beyond required
   #   }
   declared_repositories = {}
@@ -70,7 +65,6 @@ locals {
       {
         is_template     = try(repo.is_template, false)
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
-        actions_enabled = try(repo.actions_enabled, local.actions_enabled)
         required_checks = try(repo.required_checks, ["required"])
       },
     )
@@ -113,7 +107,6 @@ module "repo" {
   is_template    = each.value.is_template
   template       = each.value.template
 
-  actions_enabled = each.value.actions_enabled
   required_checks = each.value.required_checks
 }
 

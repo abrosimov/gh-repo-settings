@@ -52,13 +52,6 @@ resource "github_repository_ruleset" "baseline" {
     }
   }
 
-  lifecycle {
-    precondition {
-      condition     = local.actions_enabled
-      error_message = "Repository ${var.name} has GitHub Actions off, but every repository is gated: the required check would never report and every merge would block. Remove actions_enabled = false from its entry."
-    }
-  }
-
   rules {
     deletion            = true
     non_fast_forward    = true
@@ -71,10 +64,8 @@ resource "github_repository_ruleset" "baseline" {
       allowed_merge_methods           = ["merge"]
     }
 
-    # Every repository is gated: a merge waits for its CI, whatever the
-    # repository holds. cmd/repo-conformance stops the plan when a
-    # repository's default branch carries no run of these checks, because a
-    # check no workflow reports would block every merge.
+    # Every repository is gated. cmd/repo-conformance stops the plan when no
+    # workflow reports these checks, which would block every merge.
     required_status_checks {
       dynamic "required_check" {
         for_each = var.required_checks

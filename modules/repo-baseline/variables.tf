@@ -65,18 +65,6 @@ variable "owner_push_bypass" {
   default     = false
 }
 
-variable "actions_enabled" {
-  description = "Whether GitHub Actions is on: the repository's own declaration, or the stack-wide switch when it declares none."
-  type        = bool
-  default     = true
-}
-
-variable "actions_required" {
-  description = "Keeps GitHub Actions on whatever actions_enabled says. For a repository whose own CI applies this configuration: with Actions off there, only a local apply could turn them back on."
-  type        = bool
-  default     = false
-}
-
 variable "sha_pinning_required" {
   description = "Whether to require every action, including those from the owner and from GitHub, to be pinned to a full commit SHA. Reusable workflows can still be referenced by tag. A workflow that uses an action by tag stops starting once this is on. False leaves the repository's current setting untouched rather than turning it off."
   type        = bool

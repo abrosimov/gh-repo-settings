@@ -12,13 +12,8 @@ data "github_repository" "owned" {
 }
 
 locals {
-  # Stack-wide switch for GitHub Actions. One repository is switched against
-  # it with actions_enabled in its entry below.
-  actions_enabled = true
-
-  # On since every action used by a workflow of a repository with Actions on is
-  # pinned. A repository switched on later must have its actions pinned first: an
-  # action referenced by tag stops its workflow from starting at all.
+  # On since every action used by a workflow is pinned: an action referenced
+  # by tag stops its workflow from starting at all.
   enforce_sha_pinning = true
 
   # Every repository OpenTofu creates is generated from this template,
@@ -32,9 +27,9 @@ locals {
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics, is_template and template apply at
   # creation only; afterwards they are presentation and stay with GitHub.
-  # actions_enabled is policy and applies on every plan. The CI gate is no
-  # entry's choice: every repository is gated. Renovate is no entry's choice
-  # either: it covers a repository exactly when it is public.
+  # GitHub Actions and the CI gate are no entry's choice: every repository
+  # has both. Renovate is no entry's choice either: it covers a repository
+  # exactly when it is public.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
@@ -42,7 +37,6 @@ locals {
   #     topics          = ["go"]    # optional
   #     is_template     = false     # optional
   #     template        = null      # optional: an empty repository instead
-  #     actions_enabled = false     # optional: overrides the stack-wide switch
   #     required_checks = ["required", "required-x"] # optional: checks beyond required
   #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
@@ -167,7 +161,6 @@ locals {
       {
         is_template     = try(repo.is_template, false)
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
-        actions_enabled = try(repo.actions_enabled, local.actions_enabled)
         required_checks = try(repo.required_checks, ["required"])
         # Off unless a workflow must commit to the default branch itself.
         actions_push_bypass = try(repo.actions_push_bypass, false)
@@ -214,11 +207,9 @@ module "repo" {
   is_template    = each.value.is_template
   template       = each.value.template
 
-  actions_enabled      = each.value.actions_enabled
   required_checks      = each.value.required_checks
   actions_push_bypass  = each.value.actions_push_bypass
   owner_push_bypass    = each.value.owner_push_bypass
-  actions_required     = each.key == local.delivery_repository
   sha_pinning_required = local.enforce_sha_pinning
 }
 

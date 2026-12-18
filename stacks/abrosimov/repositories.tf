@@ -119,6 +119,7 @@ locals {
       visibility  = "public"
       description = "macOS tweaks, keyboard layouts and small wrappers"
       topics      = ["macos"]
+      ci_gated    = true
     }
     "ncp_database"            = {}
     "nomos"                   = {}

@@ -1,0 +1,16 @@
+{
+  "write_permissions": [
+    {
+      "repository": "abrosimov/gh-repo-settings",
+      "workflow": ".github/workflows/ci.yml",
+      "job": "apply",
+      "scope": "contents"
+    },
+    {
+      "repository": "abrosimov/gh-repo-settings",
+      "workflow": ".github/workflows/ci.yml",
+      "job": "publish",
+      "scope": "packages"
+    }
+  ]
+}

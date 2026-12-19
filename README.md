@@ -289,7 +289,7 @@ For every toolchain:
 | Rule | Holds when |
 |---|---|
 | `shell` | no `shell` in any `defaults.run` or step |
-| `continue-on-error` | no `continue-on-error` on any job or step |
+| `continue-on-error` | no `continue-on-error` on any job or step, composite action steps under `.github` included |
 | `write-permissions` | no `write-all`, no write scope at workflow level, and a job-level write scope only where `internal/fleetpolicy/policies/allowlist.json` names the repository, workflow, job and scope |
 | `forbidden-trigger` | no `pull_request_target` and no `workflow_run` |
 | `required-triggers` | the workflow with the job `required` runs on push to the default branch and on pull requests into it when they are opened, synchronised and reopened, with no `paths` or `paths-ignore` filter and no branch filter that leaves the default branch out |
@@ -298,7 +298,7 @@ For every toolchain:
 | `zizmor-suppression` | no zizmor configuration, and no `zizmor: ignore` comment in any YAML file under `.github`, composite actions included: findings are fixed, not silenced |
 | `actionlint` | actionlint finds nothing |
 | `baseline` | `baseline.yml` equals its rendering; checked by the plan only |
-| `workflow-syntax` | every workflow parses; checked by the plan only, while in a pull request a workflow that does not parse fails the `policy` job |
+| `workflow-syntax` | every workflow and composite action under `.github` parses |
 
 Profile `taskfile`, the only one so far:
 
@@ -317,8 +317,8 @@ A pull request here may change a repository's rendering of `baseline.yml` (its s
 template, the image digest), which reaches the repository only through the sync after the apply. So
 the plan of a pull request reports `baseline` drift and does not fail on it
 (`repo-conformance --report-baseline-drift`); the daily plan fails on drift the sync did not
-remove. When a repository's copy already equals its rendering, `workflow-sync` closes any sync pull
-request still open for it and deletes its branch.
+remove. When a repository's copy already equals its rendering, or the repository has moved to `off`,
+`workflow-sync` closes any sync pull request still open for it and deletes its branch.
 
 ## State encryption
 

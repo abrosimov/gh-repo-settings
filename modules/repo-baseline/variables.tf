@@ -88,3 +88,15 @@ variable "required_checks" {
     error_message = "required_checks must include required: it is the one gate every repository's CI reports."
   }
 }
+
+variable "ci_stage" {
+  description = "How far the fleet CI policy reaches into the repository. off: nothing. synced: workflow-sync keeps .github/workflows/baseline.yml equal to the rendering of fleet/baseline.yml.tmpl, and repo-conformance reports the workflow rules without failing. gated: the check baseline, which that workflow reports, is required too, and the toolchain-independent workflow rules fail the conformance check. strict: the toolchain rules of the repository's CI profile fail it as well. A repository moves to gated only after the pull request adding baseline.yml has merged: an open pull request without the file never reports the check."
+  type        = string
+  default     = "off"
+  nullable    = false
+
+  validation {
+    condition     = contains(["off", "synced", "gated", "strict"], var.ci_stage)
+    error_message = "ci_stage must be off, synced, gated or strict."
+  }
+}

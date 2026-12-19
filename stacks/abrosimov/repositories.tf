@@ -38,6 +38,9 @@ locals {
   #     is_template     = false     # optional
   #     template        = null      # optional: an empty repository instead
   #     required_checks = ["required", "required-x"] # optional: checks beyond required
+  #     ci_stage        = "synced"  # optional: off, synced, gated or strict (see ci_policy.tf)
+  #     ci_profile      = "taskfile" # optional: the toolchain the workflow rules expect
+  #     ci_runner       = "ubuntu-26.04" # optional: runner label of the baseline workflow
   #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
   #     owner_push_bypass = true    # optional: the owner pushes to the default branch past every rule
@@ -163,6 +166,10 @@ locals {
         is_template     = try(repo.is_template, false)
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
         required_checks = try(repo.required_checks, ["required"])
+        # The fleet CI policy; ci_policy.tf says what each stage turns on.
+        ci_stage   = try(repo.ci_stage, local.fleet_ci.stage)
+        ci_profile = try(repo.ci_profile, local.fleet_ci.profile)
+        ci_runner  = try(repo.ci_runner, local.fleet_ci.runner)
         # Off unless a workflow must commit to the default branch itself.
         actions_push_bypass = try(repo.actions_push_bypass, false)
         # Off unless a tool on the owner's machine pushes to it unattended.
@@ -210,6 +217,7 @@ module "repo" {
   template       = each.value.template
 
   required_checks      = each.value.required_checks
+  ci_stage             = each.value.ci_stage
   actions_push_bypass  = each.value.actions_push_bypass
   owner_push_bypass    = each.value.owner_push_bypass
   renovate_private     = each.value.renovate_private

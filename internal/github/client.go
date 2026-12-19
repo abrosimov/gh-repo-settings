@@ -1,9 +1,10 @@
-// Package github reads the GitHub REST API for the commands of this repository: it retries a request
-// that fails with 502, 503, 504 or a network error, bounds each response, follows next page links only
-// on the API's own host, and names the token permission a refused request needs.
+// Package github calls the GitHub REST and GraphQL APIs for the commands of this repository: it retries
+// a request that fails with 502, 503, 504 or a network error, bounds each response, follows next page
+// links only on the API's own host, and names the token permission a refused request needs.
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,9 @@ const (
 	pageSize     = "100"
 	queryPerPage = "per_page"
 	querySort    = "sort"
+
+	accessRead  = "read"
+	accessWrite = "write"
 
 	maxAttempts       = 3
 	maxResponseBytes  = 32 << 20
@@ -93,8 +97,17 @@ func (e *StatusError) PermissionDenied() bool {
 // RequirePermission turns a refusal into ErrPermission naming the permission, given as in GitHub's
 // settings ("Actions"), that the token needs to read the resource.
 func RequirePermission(err error, permission string) error {
+	return requireAccess(err, permission, accessRead)
+}
+
+// RequireWritePermission is RequirePermission for a request that changes the resource.
+func RequireWritePermission(err error, permission string) error {
+	return requireAccess(err, permission, accessWrite)
+}
+
+func requireAccess(err error, permission, access string) error {
 	if statusErr, ok := errors.AsType[*StatusError](err); ok && statusErr.PermissionDenied() {
-		return fmt.Errorf("%w (%s: read): %w", ErrPermission, permission, err)
+		return fmt.Errorf("%w (%s: %s): %w", ErrPermission, permission, access, err)
 	}
 	return err
 }
@@ -180,12 +193,16 @@ func readPage[T any](ctx context.Context, c *Client, pageURL, items string) (pag
 
 func decode[T any](resp *response, operation, decoded string, target *T) error {
 	if resp.status != http.StatusOK {
-		return fmt.Errorf("%s: %w", operation, &StatusError{Header: resp.header, Body: errorExcerpt(resp.payload), Status: resp.status})
+		return fmt.Errorf("%s: %w", operation, resp.statusError())
 	}
 	if err := json.Unmarshal(resp.payload, target); err != nil {
 		return fmt.Errorf("decoding %s: %w", decoded, err)
 	}
 	return nil
+}
+
+func (r *response) statusError() *StatusError {
+	return &StatusError{Header: r.header, Body: errorExcerpt(r.payload), Status: r.status}
 }
 
 // Every request carries the token, so a next link is followed only on the API's own host.
@@ -222,16 +239,18 @@ func hasNextRelation(params string) bool {
 }
 
 func (c *Client) get(ctx context.Context, requestURL string) (*response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, http.NoBody)
-	if err != nil {
-		return nil, fmt.Errorf("building the GitHub API request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	return c.do(ctx, http.MethodGet, requestURL, nil)
+}
 
+// do sends the request, retrying as the package describes. A write is retried too: every write this
+// package makes either repeats harmlessly or is refused by GitHub once its first attempt has landed.
+func (c *Client) do(ctx context.Context, method, requestURL string, body []byte) (*response, error) {
 	for attempt := 1; ; attempt++ {
-		resp, sendErr := c.send(req.Clone(ctx))
+		req, err := c.newRequest(ctx, method, requestURL, body)
+		if err != nil {
+			return nil, err
+		}
+		resp, sendErr := c.send(req)
 		if attempt == maxAttempts || !retryable(ctx, resp, sendErr) {
 			return resp, sendErr
 		}
@@ -239,6 +258,24 @@ func (c *Client) get(ctx context.Context, requestURL string) (*response, error) 
 			return nil, fmt.Errorf("waiting to retry the GitHub API: %w", waitErr)
 		}
 	}
+}
+
+func (c *Client) newRequest(ctx context.Context, method, requestURL string, body []byte) (*http.Request, error) {
+	var reader io.Reader = http.NoBody
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, requestURL, reader)
+	if err != nil {
+		return nil, fmt.Errorf("building the GitHub API request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req, nil
 }
 
 func retryable(ctx context.Context, resp *response, err error) bool {

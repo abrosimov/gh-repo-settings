@@ -34,6 +34,9 @@ locals {
   #     topics          = ["go"]    # optional
   #     is_template     = false     # optional
   #     required_checks = ["required", "required-x"] # optional: checks beyond required
+  #     ci_stage        = "synced"  # optional: off, synced, gated or strict (see ci_policy.tf)
+  #     ci_profile      = "taskfile" # optional: the toolchain the workflow rules expect
+  #     ci_runner       = "ubuntu-26.04" # optional: runner label of the baseline workflow
   #   }
   declared_repositories = {}
 
@@ -66,6 +69,10 @@ locals {
         is_template     = try(repo.is_template, false)
         template        = contains(local.repositories_to_create, name) ? try(repo.template, local.repository_template) : null
         required_checks = try(repo.required_checks, ["required"])
+        # The fleet CI policy; ci_policy.tf says what each stage turns on.
+        ci_stage   = try(repo.ci_stage, local.fleet_ci.stage)
+        ci_profile = try(repo.ci_profile, local.fleet_ci.profile)
+        ci_runner  = try(repo.ci_runner, local.fleet_ci.runner)
       },
     )
   }
@@ -108,6 +115,7 @@ module "repo" {
   template       = each.value.template
 
   required_checks = each.value.required_checks
+  ci_stage        = each.value.ci_stage
 }
 
 # Adopts each declared repository that already exists; a no-op for those

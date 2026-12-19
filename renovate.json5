@@ -2,5 +2,14 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>abrosimov/renovate-config#v3.7.1"
+  ],
+  "customManagers": [
+    {
+      "description": "The fleet-baseline image every repository's baseline workflow runs: the master tag, pinned by the digest the publish job pushed last",
+      "customType": "regex",
+      "managerFilePatterns": ["/^fleet/baseline-image$/"],
+      "matchStrings": ["^(?<depName>ghcr\\.io/abrosimov/fleet-baseline):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})"],
+      "datasourceTemplate": "docker"
+    }
   ]
 }

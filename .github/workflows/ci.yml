@@ -149,16 +149,23 @@ jobs:
             tofu -chdir="$STACK" show -no-color tfplan
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # The stage, profile and runner of every repository, as this
+          # change declares them, for the conformance check below.
+          tofu -chdir="$STACK" show -json tfplan \
+            | jq --exit-status '.planned_values.outputs.ci_policy.value' > "$RUNNER_TEMP/ci-policy.json"
 
       # Repository content OpenTofu does not manage: the licence, community
       # health files and a workflow reporting the gate in abrosimov, the gate
-      # alone in the organisation. Runs after a failed plan too.
+      # alone in the organisation, and in both the workflows of every
+      # repository the fleet CI policy reaches. Runs after a failed plan too,
+      # then without the workflow rules, whose stages come from the plan.
       - name: Check repository conformance
         if: ${{ !cancelled() }}
         env:
           TOKEN_ABROSIMOV: ${{ secrets.GH_TOKEN_ABROSIMOV }}
           TOKEN_ABROSIMOV_TECH: ${{ secrets.GH_TOKEN_ABROSIMOV_TECH }}
           OWNER: ${{ matrix.stack }}
+          EVENT: ${{ github.event_name }}
         # Built rather than run with go run, which turns every non-zero exit
         # into 1 and so hides whether the check found drift or failed to read.
         run: |
@@ -167,8 +174,20 @@ jobs:
             abrosimov-tech) GITHUB_TOKEN="$TOKEN_ABROSIMOV_TECH"; scope="--only-gate" ;;
           esac
           export GITHUB_TOKEN
+          policy=()
+          if [ -s "$RUNNER_TEMP/ci-policy.json" ]; then
+            policy=(--ci-policy "$RUNNER_TEMP/ci-policy.json")
+            # A pull request here may change a repository's rendering, which
+            # only the sync after its apply carries over; drift that survives
+            # the sync fails the daily run instead.
+            if [ "$EVENT" = pull_request ]; then
+              policy+=(--report-baseline-drift)
+            fi
+          else
+            echo "::warning::No plan to read the CI policy from; the workflow rules are not checked"
+          fi
           go build -o "$RUNNER_TEMP/repo-conformance" ./cmd/repo-conformance
-          "$RUNNER_TEMP/repo-conformance" --owner "$OWNER" ${scope:+"$scope"}
+          "$RUNNER_TEMP/repo-conformance" --owner "$OWNER" ${scope:+"$scope"} "${policy[@]}"
 
   # Scans the commits this change adds for secrets.
   gitleaks:
@@ -177,13 +196,36 @@ jobs:
       contents: read
     uses: abrosimov/.github/.github/workflows/gitleaks.yml@bf7f7ae43b5c4b613feb573eb7f9ba9928848b2c # master
 
+  # Builds the fleet-baseline image without pushing it, so a change that
+  # breaks the image fails before it merges.
+  image:
+    name: image
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: fleet/Dockerfile
+          push: false
+
   # The one check the baseline ruleset requires, in this repository and in
   # every other one: it stands for all the jobs above. A job skipped on
   # purpose (plan on a push) does not fail it.
   required:
     name: required
     if: always()
-    needs: [go, tofu, plan, gitleaks]
+    needs: [go, tofu, plan, gitleaks, image]
     runs-on: ubuntu-26.04
     steps:
       - name: All jobs passed
@@ -199,6 +241,9 @@ jobs:
     needs: [go, tofu]
     runs-on: ubuntu-26.04
     environment: apply
+    outputs:
+      ci_policy_abrosimov: ${{ steps.ci-policy.outputs.abrosimov }}
+      ci_policy_abrosimov_tech: ${{ steps.ci-policy.outputs.abrosimov_tech }}
     concurrency:
       group: tofu-apply
       cancel-in-progress: false
@@ -252,6 +297,15 @@ jobs:
           tofu -chdir=stacks/abrosimov-tech init -input=false
           tofu -chdir=stacks/abrosimov-tech apply -input=false -auto-approve -no-color
 
+      # The CI policy as applied, for the sync job.
+      - name: Read the CI policy
+        id: ci-policy
+        run: |
+          {
+            echo "abrosimov=$(tofu -chdir=stacks/abrosimov output -json ci_policy | jq --compact-output .)"
+            echo "abrosimov_tech=$(tofu -chdir=stacks/abrosimov-tech output -json ci_policy | jq --compact-output .)"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Commit the state
         if: always()
         working-directory: .tofu-state
@@ -265,3 +319,116 @@ jobs:
           fi
           git commit -m "Apply ${GITHUB_SHA}"
           git push origin HEAD:tofu-state
+
+  # Publishes the fleet-baseline image that every repository's baseline
+  # workflow runs. The workflow references it by digest, so a new image
+  # reaches a repository only through fleet/baseline-image, which Renovate
+  # moves to the digest published here, and the sync that follows.
+  publish:
+    name: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [go, image]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the GitHub container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: fleet/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/abrosimov/fleet-baseline:master
+            ghcr.io/abrosimov/fleet-baseline:${{ github.sha }}
+
+  # Keeps .github/workflows/baseline.yml of every repository the fleet CI
+  # policy reaches equal to its rendering of fleet/baseline.yml.tmpl, through
+  # a pull request the fleet-sync GitHub App opens, whose commits GitHub
+  # signs, and closes the sync pull request of a repository moved to off.
+  # Before the App is set up, it is skipped while every repository is off.
+  sync:
+    name: sync (${{ matrix.owner }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [apply]
+    runs-on: ubuntu-26.04
+    environment: apply
+    concurrency:
+      group: fleet-sync-${{ matrix.owner }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        owner: [abrosimov, abrosimov-tech]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Write the CI policy
+        id: policy
+        env:
+          OWNER: ${{ matrix.owner }}
+          POLICY_ABROSIMOV: ${{ needs.apply.outputs.ci_policy_abrosimov }}
+          POLICY_ABROSIMOV_TECH: ${{ needs.apply.outputs.ci_policy_abrosimov_tech }}
+          HAS_APP: ${{ secrets.FLEET_SYNC_CLIENT_ID != '' }}
+        # Runs once the App exists even while every repository is off, so a
+        # sync pull request left open for a repository moved to off is closed.
+        run: |
+          case "$OWNER" in
+            abrosimov) policy="$POLICY_ABROSIMOV" ;;
+            abrosimov-tech) policy="$POLICY_ABROSIMOV_TECH" ;;
+          esac
+          printf '%s' "$policy" > "$RUNNER_TEMP/ci-policy.json"
+          reached="$(jq '[.repositories[] | select(.stage != "off")] | length' "$RUNNER_TEMP/ci-policy.json")"
+          if [ "$reached" != 0 ] || [ "$HAS_APP" = true ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No repository of $OWNER is past the off stage and no fleet-sync App is set up; nothing to sync"
+          fi
+
+      - name: Create the App token
+        id: token
+        if: steps.policy.outputs.run == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.FLEET_SYNC_CLIENT_ID }}
+          private-key: ${{ secrets.FLEET_SYNC_PRIVATE_KEY }}
+          owner: ${{ matrix.owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Sync the baseline workflow
+        if: steps.policy.outputs.run == 'true'
+        env:
+          GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+          OWNER: ${{ matrix.owner }}
+        run: |
+          go build -o "$RUNNER_TEMP/workflow-sync" ./cmd/workflow-sync
+          "$RUNNER_TEMP/workflow-sync" --owner "$OWNER" --ci-policy "$RUNNER_TEMP/ci-policy.json"

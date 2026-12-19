@@ -2,24 +2,48 @@ package conformance
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/abrosimov/gh-repo-settings/internal/github"
+	"github.com/abrosimov/gh-repo-settings/internal/workflowfacts"
 )
 
 const (
 	treeEntryBlob = "blob"
 	treeEntryTree = "tree"
+
+	dotGitHubDir       = ".github"
+	workflowsDir       = "workflows"
+	blobEncodingBase64 = "base64"
 )
 
 var (
 	ErrContentsUnreadable = errors.New("default branch tree is unreadable: the token may lack read access to contents")
 
 	errRepositoryEmpty = errors.New("repository is empty")
+	errBlobEncoding    = errors.New("GitHub returned a blob in an unknown encoding")
 )
+
+// WorkflowSnapshot is what the workflow rules read of one commit: the entries of the root and of .github
+// as paths from the root, the workflows directly under .github/workflows, and every other .yml and .yaml
+// file under .github at any depth, composite actions among them, with their content.
+type WorkflowSnapshot struct {
+	HeadSHA   string
+	Files     []string
+	Workflows []github.File
+	OtherYAML []github.File
+}
+
+type gitBlob struct {
+	Content  string `json:"content"`
+	Encoding string `json:"encoding"`
+}
 
 type GitHubClient struct {
 	api *github.Client
@@ -78,7 +102,7 @@ func (c *GitHubClient) toRepository(ctx context.Context, owner string, listed *g
 		return Repository{}, err
 	}
 	repo.Root = toEntries(root)
-	if repo.DotGitHub, err = c.subtree(ctx, &repo, root, ".github"); err != nil {
+	if repo.DotGitHub, err = c.subtree(ctx, &repo, root, dotGitHubDir); err != nil {
 		return Repository{}, err
 	}
 	if repo.Docs, err = c.subtree(ctx, &repo, root, "docs"); err != nil {
@@ -183,17 +207,136 @@ func (c *GitHubClient) tree(ctx context.Context, repo *Repository, ref string) (
 	operation := "reading the tree " + ref + " of " + repo.Owner + "/" + repo.Name
 	path := github.RepositoryPath(repo.Owner, repo.Name) + "/git/trees/" + github.EscapeRef(ref)
 	tree, err := github.Get[gitTree](ctx, c.api, path, operation)
-	switch github.StatusOf(err) {
-	case http.StatusConflict:
+	if github.StatusOf(err) == http.StatusConflict {
 		return nil, errRepositoryEmpty
-	case http.StatusForbidden, http.StatusNotFound:
+	}
+	if statusErr, ok := errors.AsType[*github.StatusError](err); ok && statusErr.PermissionDenied() {
 		return nil, fmt.Errorf("%s/%s: %w", repo.Owner, repo.Name, ErrContentsUnreadable)
-	default:
 	}
 	if err != nil {
 		return nil, err
 	}
 	return &tree, nil
+}
+
+// ReadWorkflows reads, at the head of the default branch, the entries of the root and of .github, every
+// workflow directly under .github/workflows and then every other YAML file under .github.
+func (c *GitHubClient) ReadWorkflows(ctx context.Context, repo *Repository) (*WorkflowSnapshot, error) {
+	head, err := c.api.BranchHead(ctx, repo.Owner, repo.Name, repo.DefaultBranch)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := &WorkflowSnapshot{HeadSHA: head, Files: []string{}, Workflows: []github.File{}, OtherYAML: []github.File{}}
+	root, err := c.tree(ctx, repo, head)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.Files = appendPaths(snapshot.Files, "", root)
+	sha, found := subtreeSHA(root, dotGitHubDir)
+	if !found {
+		return snapshot, nil
+	}
+	dotGitHub, err := c.tree(ctx, repo, sha)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.Files = appendPaths(snapshot.Files, dotGitHubDir+"/", dotGitHub)
+	var workflows *gitTree
+	if sha, found := subtreeSHA(dotGitHub, workflowsDir); found {
+		if workflows, err = c.tree(ctx, repo, sha); err != nil {
+			return nil, err
+		}
+		if snapshot.Workflows, err = c.yamlBlobs(ctx, repo, workflowfacts.WorkflowsDir, workflows, snapshot.Workflows); err != nil {
+			return nil, err
+		}
+	}
+	if snapshot.OtherYAML, err = c.otherYAML(ctx, repo, dotGitHubDir, dotGitHub, workflows, snapshot.OtherYAML); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// otherYAML appends the YAML files under dir, whose tree is given, at any depth, except those directly
+// under .github/workflows; that directory's tree, already read, is passed as workflows.
+func (c *GitHubClient) otherYAML(ctx context.Context, repo *Repository, dir string, tree, workflows *gitTree,
+	files []github.File,
+) ([]github.File, error) {
+	var err error
+	if dir != workflowfacts.WorkflowsDir {
+		if files, err = c.yamlBlobs(ctx, repo, dir, tree, files); err != nil {
+			return nil, err
+		}
+	}
+	for _, entry := range tree.Tree {
+		if entry.Type != treeEntryTree {
+			continue
+		}
+		subdir := dir + "/" + entry.Path
+		subtree := workflows
+		if subdir != workflowfacts.WorkflowsDir {
+			if subtree, err = c.tree(ctx, repo, entry.SHA); err != nil {
+				return nil, err
+			}
+		}
+		if files, err = c.otherYAML(ctx, repo, subdir, subtree, workflows, files); err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
+}
+
+func (c *GitHubClient) yamlBlobs(ctx context.Context, repo *Repository, dir string, tree *gitTree, files []github.File) (
+	[]github.File, error,
+) {
+	for _, entry := range tree.Tree {
+		if entry.Type != treeEntryBlob || !isYAMLFile(entry.Path) {
+			continue
+		}
+		content, err := c.blob(ctx, repo, entry.SHA)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, github.File{Path: dir + "/" + entry.Path, Content: content})
+	}
+	return files, nil
+}
+
+func (c *GitHubClient) blob(ctx context.Context, repo *Repository, sha string) ([]byte, error) {
+	operation := "reading the blob " + sha + " of " + repo.Owner + "/" + repo.Name
+	path := github.RepositoryPath(repo.Owner, repo.Name) + "/git/blobs/" + url.PathEscape(sha)
+	blob, err := github.Get[gitBlob](ctx, c.api, path, operation)
+	if err != nil {
+		return nil, github.RequirePermission(err, github.PermissionContents)
+	}
+	if blob.Encoding != blobEncodingBase64 {
+		return nil, fmt.Errorf("%s: %w %q", operation, errBlobEncoding, blob.Encoding)
+	}
+	content, err := base64.StdEncoding.DecodeString(blob.Content)
+	if err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", operation, err)
+	}
+	return content, nil
+}
+
+func subtreeSHA(tree *gitTree, name string) (string, bool) {
+	for _, entry := range tree.Tree {
+		if entry.Path == name && entry.Type == treeEntryTree {
+			return entry.SHA, true
+		}
+	}
+	return "", false
+}
+
+func appendPaths(paths []string, prefix string, tree *gitTree) []string {
+	for _, entry := range tree.Tree {
+		paths = append(paths, prefix+entry.Path)
+	}
+	return paths
+}
+
+// isYAMLFile mirrors workflowfacts: a .yml or .yaml file, the ones GitHub runs and the policy reads.
+func isYAMLFile(name string) bool {
+	return strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".yaml")
 }
 
 func toEntries(tree *gitTree) []Entry {

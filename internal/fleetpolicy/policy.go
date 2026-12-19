@@ -45,6 +45,8 @@ const (
 	allowlistFile = policiesDir + "/allowlist.json"
 
 	universalQuery = "data.fleet.universal.violation"
+
+	RuleWorkflowSyntax = "workflow-syntax"
 )
 
 var (
@@ -166,6 +168,18 @@ func (e *Engine) Evaluate(ctx context.Context, repo *workflowfacts.Repository, p
 		)
 	})
 	return universal, nil
+}
+
+// SyntaxViolations reports each workflow or action file that is not YAML as a universal violation, since
+// none of the other rules can read it.
+func SyntaxViolations(unparsable []workflowfacts.Unparsable) []Violation {
+	violations := make([]Violation, 0, len(unparsable))
+	for _, u := range unparsable {
+		violations = append(violations, Violation{
+			Rule: RuleWorkflowSyntax, File: u.File, Message: u.Err.Error(), Group: GroupUniversal,
+		})
+	}
+	return violations
 }
 
 func baseOptions() ([]func(*rego.Rego), error) {

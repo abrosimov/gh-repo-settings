@@ -80,12 +80,16 @@ func run(ctx context.Context, args []string, env *environment) int {
 	syncer := workflowsync.NewSyncer(github.NewClient(env.httpClient, env.endpoint, token, env.backoff), owner)
 	var counts tally
 	for i := range entries {
+		var synced workflowsync.Report
 		if entries[i].Setting.Stage == fleetpolicy.StageOff {
-			counts.off++
+			synced = syncer.Withdraw(ctx, &entries[i])
+		} else {
+			synced = syncer.Sync(ctx, &entries[i])
+		}
+		counts.add(synced.Outcome)
+		if synced.Outcome == workflowsync.OutcomeOff && synced.Detail == "" {
 			continue
 		}
-		synced := syncer.Sync(ctx, &entries[i])
-		counts.add(synced.Outcome)
 		if _, err := fmt.Fprintln(env.stdout, synced.String()); err != nil {
 			return fail(env.stderr, fmt.Errorf("writing the report: %w", err))
 		}
@@ -121,6 +125,8 @@ func (t *tally) add(outcome workflowsync.Outcome) {
 		t.skipped++
 	case workflowsync.OutcomeFailed:
 		t.failed++
+	case workflowsync.OutcomeOff:
+		t.off++
 	default:
 		t.failed++
 	}
@@ -160,8 +166,9 @@ func usage(flags *flag.FlagSet) {
 		"than archived, forked or empty ones, equal to its rendering of fleet/baseline.yml.tmpl: where it differs,\n" +
 		"brings the branch " + workflowsync.SyncBranch + " to the default branch plus one commit GitHub signs, opens\n" +
 		"a pull request from it unless one is open, and turns on auto-merge with a merge commit. Where it is\n" +
-		"equal, closes any pull request still open from " + workflowsync.SyncBranch + " and deletes the branch.\n" +
-		"Prints one line per repository. Uses the token in GITHUB_TOKEN, which needs write access to Contents,\n" +
+		"equal, and in a repository at off that is not archived, closes any pull request still open from\n" +
+		workflowsync.SyncBranch + " and deletes the branch. Prints one line per repository, none for a repository\n" +
+		"at off that needed nothing. Uses the token in GITHUB_TOKEN, which needs write access to Contents,\n" +
 		"Pull requests and Workflows. Exits 1 when a repository failed, 2 when nothing could be done.\n\nFlags:\n"
 	if _, err := io.WriteString(flags.Output(), text); err != nil {
 		return

@@ -80,7 +80,7 @@ func evaluatePolicy(ctx context.Context, env *environment, opts *policyOptions) 
 	if payload.Repository.DefaultBranch == "" {
 		return nil, errDefaultBranchUnset
 	}
-	facts, err := workflowfacts.Normalise(os.DirFS(opts.dir))
+	facts, unparsable, err := workflowfacts.Normalise(os.DirFS(opts.dir))
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,11 @@ func evaluatePolicy(ctx context.Context, env *environment, opts *policyOptions) 
 	if err != nil {
 		return nil, err
 	}
-	return engine.Evaluate(ctx, facts, opts.profile)
+	evaluated, err := engine.Evaluate(ctx, facts, opts.profile)
+	if err != nil {
+		return nil, err
+	}
+	return append(fleetpolicy.SyntaxViolations(unparsable), evaluated...), nil
 }
 
 // reportViolations annotates every violation, an error where the stage fails it and a warning where it

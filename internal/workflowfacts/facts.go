@@ -158,17 +158,24 @@ type Finding struct {
 	Column  int    `json:"column"`
 }
 
+// Unparsable is a workflow or action file that is not YAML, of which nothing else is read. Err names the file.
+type Unparsable struct {
+	Err  error
+	File string
+}
+
 // Normalise reads the workflows directly under .github/workflows, every other YAML file under .github and
 // the entries of the root and of .github. Name, DefaultBranch and Lint are left for the caller, which
-// knows the repository and the runner.
-func Normalise(fsys fs.FS) (*Repository, error) {
+// knows the repository and the runner. A workflow or action file that is not YAML is left out of the
+// facts and returned as Unparsable; only a file or directory that cannot be read fails it.
+func Normalise(fsys fs.FS) (*Repository, []Unparsable, error) {
 	files, err := repositoryFiles(fsys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	paths, err := WorkflowFiles(fsys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	repo := &Repository{
 		Files:     files,
@@ -177,21 +184,24 @@ func Normalise(fsys fs.FS) (*Repository, error) {
 		YAMLFiles: []YAMLFile{},
 		Lint:      []Finding{},
 	}
+	unparsable := []Unparsable{}
 	for _, p := range paths {
-		content, err := fs.ReadFile(fsys, p)
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", p, err)
+		content, readErr := fs.ReadFile(fsys, p)
+		if readErr != nil {
+			return nil, nil, fmt.Errorf("reading %s: %w", p, readErr)
 		}
-		workflow, err := NormaliseWorkflow(p, content)
-		if err != nil {
-			return nil, err
+		workflow, parseErr := NormaliseWorkflow(p, content)
+		if parseErr != nil {
+			unparsable = append(unparsable, Unparsable{File: p, Err: parseErr})
+			continue
 		}
 		repo.Workflows = append(repo.Workflows, *workflow)
 	}
-	if err := addOtherYAMLFiles(fsys, repo); err != nil {
-		return nil, err
+	unparsable, err = addOtherYAMLFiles(fsys, repo, unparsable)
+	if err != nil {
+		return nil, nil, err
 	}
-	return repo, nil
+	return repo, unparsable, nil
 }
 
 // AddYAMLFile adds a .yml or .yaml file under .github that is not a workflow GitHub runs: its comments and,
@@ -273,9 +283,10 @@ func repositoryFiles(fsys fs.FS) ([]string, error) {
 	return files, nil
 }
 
-// addOtherYAMLFiles adds the .yml and .yaml files under .github, at any depth, other than the workflows.
-func addOtherYAMLFiles(fsys fs.FS, repo *Repository) error {
-	return fs.WalkDir(fsys, dotGitHub, func(p string, entry fs.DirEntry, err error) error {
+// addOtherYAMLFiles adds the .yml and .yaml files under .github, at any depth, other than the workflows,
+// and appends the action files that are not YAML to unparsable.
+func addOtherYAMLFiles(fsys fs.FS, repo *Repository, unparsable []Unparsable) ([]Unparsable, error) {
+	err := fs.WalkDir(fsys, dotGitHub, func(p string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			if p == dotGitHub && errors.Is(err, fs.ErrNotExist) {
 				return fs.SkipAll
@@ -289,8 +300,15 @@ func addOtherYAMLFiles(fsys fs.FS, repo *Repository) error {
 		if readErr != nil {
 			return fmt.Errorf("reading %s: %w", p, readErr)
 		}
-		return repo.AddYAMLFile(p, content)
+		if parseErr := repo.AddYAMLFile(p, content); parseErr != nil {
+			unparsable = append(unparsable, Unparsable{File: p, Err: parseErr})
+		}
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return unparsable, nil
 }
 
 func isYAML(name string) bool {

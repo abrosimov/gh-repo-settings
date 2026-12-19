@@ -43,6 +43,7 @@ const (
 	OutcomeProposed Outcome = "pull request"
 	OutcomeSkipped  Outcome = "skipped"
 	OutcomeFailed   Outcome = "failed"
+	OutcomeOff      Outcome = "off"
 )
 
 var errOwnerMoved = errors.New("GitHub answers for another owner: the repository was transferred or renamed")
@@ -115,6 +116,34 @@ func (s *Syncer) Sync(ctx context.Context, entry *cipolicy.Entry) Report {
 		return report
 	}
 	report.Outcome, report.Detail = OutcomeProposed, strings.Join(actions, "; ")
+	return report
+}
+
+// Withdraw closes the open pull requests from the sync branch of a repository at the off stage, which would
+// otherwise merge the baseline into a repository the policy leaves alone, and deletes the branch. It makes
+// no write to a repository that does not exist, is archived or has no such pull request.
+func (s *Syncer) Withdraw(ctx context.Context, entry *cipolicy.Entry) Report {
+	report := Report{Repository: s.owner + "/" + entry.Name, Outcome: OutcomeOff}
+	repo, err := s.api.Repository(ctx, s.owner, entry.Name)
+	switch {
+	case github.StatusOf(err) == http.StatusNotFound:
+		return report
+	case err != nil:
+		report.Outcome, report.Err = OutcomeFailed, err
+		return report
+	case !strings.EqualFold(repo.Owner.Login, s.owner):
+		report.Outcome, report.Err = OutcomeFailed, fmt.Errorf("%w (%s)", errOwnerMoved, repo.FullName())
+		return report
+	case repo.Archived:
+		return report
+	default:
+	}
+	closed, err := s.closeStale(ctx, &target{entry: entry, repo: &repo})
+	if err != nil {
+		report.Outcome, report.Err = OutcomeFailed, err
+		return report
+	}
+	report.Detail = strings.Join(closed, "; ")
 	return report
 }
 

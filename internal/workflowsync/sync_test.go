@@ -1568,3 +1568,284 @@ func TestSyncOfARepositoryOutOfSyncLeavesTheOpenSyncPullRequestToTheProposal(t *
 		}
 	}
 }
+
+func (x *fixture) withdraw(t *testing.T) workflowsync.Report {
+	t.Helper()
+	entry := entryFor(rendering)
+	entry.Setting.Stage = fleetpolicy.StageOff
+	return x.syncer.Withdraw(t.Context(), entry)
+}
+
+func requestLines(f *fakeGitHub) []string {
+	requests := f.requests()
+	lines := make([]string, 0, len(requests))
+	for _, r := range requests {
+		lines = append(lines, r.method+" "+strings.TrimPrefix(r.path, repoPrefix))
+	}
+	return lines
+}
+
+func hookRefusingGET(path string, status int) hook {
+	return func(_ *fakeGitHub, r *logged, _ int) (int, string, bool) {
+		if r.method == http.MethodGet && r.path == path {
+			return status, `{"message":"refused"}`, true
+		}
+		return 0, "", false
+	}
+}
+
+func TestWithdrawClosesTheOpenSyncPullRequestAndDeletesItsBranch(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeOff)
+	wantDetail := "closed stale pull request #7 " + pullURL(7) + "; deleted " + syncBranch
+	if report.Detail != wantDetail || report.String() != testOwner+"/"+testRepo+": off: "+wantDetail {
+		t.Errorf("report = %q with detail %q, want the off line naming the pull request and the branch", report.String(), report.Detail)
+	}
+	want := []string{"GET ", "GET /pulls", "PATCH /pulls/7", "DELETE /git/refs/heads/" + syncBranch}
+	if got := requestLines(x.fake); !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+	if got, want := x.fake.writes(), []string{closeWrite(7), "DELETE /git/refs/heads/" + syncBranch}; !slices.Equal(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+	if !x.fake.pulls[0].closed {
+		t.Error("pull request #7 is still open")
+	}
+	if _, exists := x.fake.branches[syncBranch]; exists {
+		t.Errorf("branches = %v, want %s deleted", x.fake.branches, syncBranch)
+	}
+}
+
+func TestWithdrawClosesEveryOpenSyncPullRequestAndDeletesTheBranchOnce(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7, 9)
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeOff)
+	wantLine := testOwner + "/" + testRepo + ": off: closed stale pull request #7 " + pullURL(7) +
+		"; closed stale pull request #9 " + pullURL(9) + "; deleted " + syncBranch
+	if report.String() != wantLine {
+		t.Errorf("report = %q, want %q", report.String(), wantLine)
+	}
+	wantWrites := []string{closeWrite(7), closeWrite(9), "DELETE /git/refs/heads/" + syncBranch}
+	if got := x.fake.writes(); !slices.Equal(got, wantWrites) {
+		t.Errorf("writes = %v, want %v", got, wantWrites)
+	}
+	for _, p := range x.fake.pulls {
+		if !p.closed {
+			t.Errorf("pull request #%d is still open", p.number)
+		}
+	}
+}
+
+func TestWithdrawWithNoOpenSyncPullRequestOnlyReadsTheRepositoryAndItsPulls(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(x *fixture)
+	}{
+		{"no pull request at all", func(*fixture) {}},
+		{"a leftover sync branch and no pull request", func(x *fixture) { x.fake.branches[syncBranch] = initialHead }},
+		{"only a closed sync pull request", func(x *fixture) {
+			x.fake.pulls = []*pullState{{number: 7, head: syncBranch, base: "main", closed: true}}
+		}},
+		{"open pull requests from other branches and into other bases", func(x *fixture) {
+			x.fake.pulls = []*pullState{
+				{number: 3, head: "feature", base: "main"},
+				{number: 4, head: syncBranch, base: "release"},
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x := newFixture(t)
+			tt.setup(x)
+
+			report := x.withdraw(t)
+
+			requireOutcome(t, &report, workflowsync.OutcomeOff)
+			if report.Detail != "" || report.String() != testOwner+"/"+testRepo+": off" {
+				t.Errorf("report = %q (detail %q), want a bare off line", report.String(), report.Detail)
+			}
+			if got, want := requestLines(x.fake), []string{"GET ", "GET /pulls"}; !slices.Equal(got, want) {
+				t.Errorf("requests = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestWithdrawLeavesAnArchivedRepositoryAloneAfterReadingIt(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+	x.fake.archived = true
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeOff)
+	if report.Detail != "" {
+		t.Errorf("Detail = %q, want none for an archived repository", report.Detail)
+	}
+	if got, want := requestLines(x.fake), []string{"GET "}; !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+	if x.fake.pulls[0].closed {
+		t.Error("the pull request of an archived repository was closed")
+	}
+}
+
+func TestWithdrawOfARepositoryThatDoesNotExistIsOffWithoutFurtherRequests(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+	x.fake.hook = hookRefusingGET(repoPrefix, http.StatusNotFound)
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeOff)
+	if report.Detail != "" {
+		t.Errorf("Detail = %q, want none", report.Detail)
+	}
+	if got, want := requestLines(x.fake), []string{"GET "}; !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+}
+
+func TestWithdrawFailsWhenGitHubAnswersForAnotherOwnerAndMakesNoFurtherRequest(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+	x.fake.ownerLogin = "someone-else"
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeFailed)
+	if !strings.Contains(report.Err.Error(), "another owner") || !strings.Contains(report.Err.Error(), "someone-else/"+testRepo) {
+		t.Errorf("Err = %q, want it to say the repository answers for someone-else/%s", report.Err, testRepo)
+	}
+	if got, want := requestLines(x.fake), []string{"GET "}; !slices.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+	if x.fake.pulls[0].closed {
+		t.Error("a pull request of another owner's repository was closed")
+	}
+}
+
+func TestWithdrawTakesTheOwnerOfTheRepositoryIgnoringCase(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+	x.fake.ownerLogin = "ABROSIMOV"
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeOff)
+	if !x.fake.pulls[0].closed {
+		t.Error("pull request #7 is still open")
+	}
+}
+
+func TestWithdrawNamesThePermissionARefusedRequestNeeds(t *testing.T) {
+	tests := []struct {
+		name          string
+		method        string
+		path          string
+		want          string
+		wantWrites    []string
+		branchStays   bool
+		pullStaysOpen bool
+	}{
+		{"reading the repository", http.MethodGet, repoPrefix, "(Metadata: read)", nil, true, true},
+		{"listing the pull requests", http.MethodGet, repoPrefix + "/pulls", "(Pull requests: read)", nil, true, true},
+		{"closing the pull request", http.MethodPatch, repoPrefix + "/pulls/7", "(Pull requests: write)", []string{closeWrite(7)}, true, true},
+		{
+			"deleting the branch", http.MethodDelete, repoPrefix + "/git/refs/heads/" + syncBranch, "(Contents: write)",
+			[]string{closeWrite(7), "DELETE /git/refs/heads/" + syncBranch}, true, false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x := newFixture(t)
+			x.inSyncWithOpenSyncPulls(7)
+			x.fake.hook = func(_ *fakeGitHub, r *logged, _ int) (int, string, bool) {
+				if r.method == tt.method && r.path == tt.path {
+					return http.StatusForbidden, `{"message":"Resource not accessible by personal access token"}`, true
+				}
+				return 0, "", false
+			}
+
+			report := x.withdraw(t)
+
+			requireOutcome(t, &report, workflowsync.OutcomeFailed)
+			if !errors.Is(report.Err, github.ErrPermission) || !strings.Contains(report.Err.Error(), tt.want) {
+				t.Errorf("Err = %v, want ErrPermission naming %s", report.Err, tt.want)
+			}
+			if got := x.fake.writes(); !slices.Equal(got, tt.wantWrites) {
+				t.Errorf("writes = %v, want %v", got, tt.wantWrites)
+			}
+			if _, exists := x.fake.branches[syncBranch]; exists != tt.branchStays {
+				t.Errorf("sync branch exists = %t, want %t", exists, tt.branchStays)
+			}
+			if x.fake.pulls[0].closed == tt.pullStaysOpen {
+				t.Errorf("pull request #7 closed = %t, want %t", x.fake.pulls[0].closed, !tt.pullStaysOpen)
+			}
+		})
+	}
+}
+
+func TestWithdrawReportsAFailureWithTheRepositoryAndTheReason(t *testing.T) {
+	x := newFixture(t)
+	x.fake.hook = hookRefusingGET(repoPrefix, http.StatusInternalServerError)
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeFailed)
+	if want := testOwner + "/" + testRepo + ": failed: " + report.Err.Error(); report.String() != want {
+		t.Errorf("String() = %q, want %q", report.String(), want)
+	}
+	if github.StatusOf(report.Err) != http.StatusInternalServerError {
+		t.Errorf("Err = %v, want the 500 status error", report.Err)
+	}
+}
+
+func TestWithdrawStopsAtTheFirstPullRequestItCannotCloseAndKeepsTheBranch(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7, 9, 11)
+	x.fake.hook = func(_ *fakeGitHub, r *logged, _ int) (int, string, bool) {
+		if r.method == http.MethodPatch && r.path == repoPrefix+"/pulls/9" {
+			return http.StatusUnprocessableEntity, `{"message":"Validation Failed"}`, true
+		}
+		return 0, "", false
+	}
+
+	report := x.withdraw(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeFailed)
+	if !strings.Contains(report.Err.Error(), "closing pull request #9 of "+testOwner+"/"+testRepo) {
+		t.Errorf("Err = %q, want it to name the pull request that could not be closed", report.Err)
+	}
+	if got, want := x.fake.writes(), []string{closeWrite(7), closeWrite(9)}; !slices.Equal(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+	if _, exists := x.fake.branches[syncBranch]; !exists {
+		t.Error("the sync branch was deleted although a pull request from it is still open")
+	}
+}
+
+func TestWithdrawWithACancelledContextFailsWithoutAnyRequest(t *testing.T) {
+	x := newFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	entry := entryFor(rendering)
+	entry.Setting.Stage = fleetpolicy.StageOff
+
+	report := x.syncer.Withdraw(ctx, entry)
+
+	requireOutcome(t, &report, workflowsync.OutcomeFailed)
+	if !errors.Is(report.Err, context.Canceled) {
+		t.Errorf("Err = %v, want context.Canceled", report.Err)
+	}
+	if got := len(x.fake.requests()); got != 0 {
+		t.Errorf("got %d requests, want none", got)
+	}
+}

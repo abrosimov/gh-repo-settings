@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -54,9 +56,16 @@ type harness struct {
 func newHarness(t *testing.T, token string) *harness {
 	t.Helper()
 	github := &requestLog{t: t}
-	server := httptest.NewServer(github)
+	h := newHarnessServing(t, token, github)
+	h.github = github
+	return h
+}
+
+func newHarnessServing(t *testing.T, token string, handler http.Handler) *harness {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	h := &harness{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, github: github}
+	h := &harness{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, github: &requestLog{t: t}}
 	h.env = &environment{
 		stdout: h.stdout,
 		stderr: h.stderr,
@@ -75,6 +84,125 @@ func newHarness(t *testing.T, token string) *harness {
 
 func (h *harness) run(args ...string) int {
 	return run(context.Background(), args, h.env)
+}
+
+const syncBranchName = "fleet-baseline-sync"
+
+type offRepo struct {
+	pulls       []int
+	readStatus  int
+	closeStatus int
+	archived    bool
+}
+
+// offGitHub answers for repositories at the off stage: reading the repository and its open sync pull
+// requests, closing them and deleting the sync branch. It records every request.
+type offGitHub struct {
+	t        *testing.T
+	repos    map[string]*offRepo
+	requests []string
+	mu       sync.Mutex
+}
+
+func (g *offGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.requests = append(g.requests, r.Method+" "+r.URL.Path)
+	rest, ok := strings.CutPrefix(r.URL.Path, "/repos/"+testOwner+"/")
+	if !ok {
+		g.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusTeapot)
+		return
+	}
+	name, tail, _ := strings.Cut(rest, "/")
+	repo, known := g.repos[name]
+	status, answer := http.StatusNotFound, any(map[string]string{"message": "Not Found"})
+	switch {
+	case !known:
+	case r.Method == http.MethodGet && tail == "":
+		status, answer = g.read(name, repo)
+	case r.Method == http.MethodGet && tail == "pulls":
+		status, answer = http.StatusOK, g.openPulls(name, repo)
+	case r.Method == http.MethodPatch && strings.HasPrefix(tail, "pulls/"):
+		status, answer = g.close(repo, strings.TrimPrefix(tail, "pulls/"))
+	case r.Method == http.MethodDelete && tail == "git/refs/heads/"+syncBranchName:
+		status, answer = http.StatusNoContent, nil
+	default:
+		g.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		status, answer = http.StatusTeapot, map[string]string{"message": "unexpected"}
+	}
+	w.WriteHeader(status)
+	if answer != nil {
+		if err := json.NewEncoder(w).Encode(answer); err != nil {
+			g.t.Errorf("encoding the response: %v", err)
+		}
+	}
+}
+
+func (g *offGitHub) read(name string, repo *offRepo) (status int, answer any) {
+	if repo.readStatus != 0 {
+		return repo.readStatus, map[string]string{"message": "refused"}
+	}
+	return http.StatusOK, map[string]any{
+		"name": name, "owner": map[string]string{"login": testOwner, "type": "User"},
+		"archived": repo.archived, "default_branch": "main",
+	}
+}
+
+func (g *offGitHub) openPulls(name string, repo *offRepo) []map[string]any {
+	listed := make([]map[string]any, 0, len(repo.pulls))
+	for _, number := range repo.pulls {
+		listed = append(listed, map[string]any{
+			"number": number, "node_id": "PR_" + strconv.Itoa(number), "auto_merge": nil,
+			"html_url": "https://github.com/" + testOwner + "/" + name + "/pull/" + strconv.Itoa(number),
+			"head":     map[string]string{"ref": syncBranchName}, "base": map[string]string{"ref": "main"},
+			"updated_at": "2026-01-01T00:00:00Z",
+		})
+	}
+	return listed
+}
+
+func (g *offGitHub) close(repo *offRepo, number string) (status int, answer any) {
+	if repo.closeStatus != 0 {
+		return repo.closeStatus, map[string]string{"message": "Resource not accessible by personal access token"}
+	}
+	for i, open := range repo.pulls {
+		if strconv.Itoa(open) == number {
+			repo.pulls = append(repo.pulls[:i], repo.pulls[i+1:]...)
+			return http.StatusOK, map[string]any{"number": open}
+		}
+	}
+	return http.StatusNotFound, map[string]string{"message": "Not Found"}
+}
+
+func (g *offGitHub) seen() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.requests)
+}
+
+func (g *offGitHub) writes() []string {
+	var writes []string
+	for _, request := range g.seen() {
+		if !strings.HasPrefix(request, http.MethodGet+" ") {
+			writes = append(writes, request)
+		}
+	}
+	return writes
+}
+
+func newOffHarness(t *testing.T, repos map[string]*offRepo) (*harness, *offGitHub) {
+	t.Helper()
+	fake := &offGitHub{t: t, repos: repos}
+	return newHarnessServing(t, testToken, fake), fake
+}
+
+func allOff(names ...string) map[string]*offRepo {
+	repos := map[string]*offRepo{}
+	for _, name := range names {
+		repos[name] = &offRepo{}
+	}
+	return repos
 }
 
 func writePolicy(t *testing.T, owner string, repositories map[string][3]string) string {
@@ -224,7 +352,7 @@ func TestRunNamesThePolicyFileOfAnotherOwner(t *testing.T) {
 }
 
 func TestRunTakesThePolicyOwnerIgnoringCase(t *testing.T) {
-	h := newHarness(t, testToken)
+	h, _ := newOffHarness(t, allOff("one"))
 	path := writePolicy(t, "ABROSIMOV", map[string][3]string{"one": offSetting()})
 
 	code := h.run("--owner", "abrosimov", "--ci-policy", path)
@@ -283,7 +411,7 @@ func TestRunChecksThePolicyBeforeTheToken(t *testing.T) {
 }
 
 func TestRunWithEveryRepositoryOffSyncsNothingAndCountsThemOff(t *testing.T) {
-	h := newHarness(t, testToken)
+	h, fake := newOffHarness(t, allOff("alpha", "beta", "gamma"))
 	path := writePolicy(t, testOwner, map[string][3]string{"alpha": offSetting(), "beta": offSetting(), "gamma": offSetting()})
 
 	code := h.run("--owner", testOwner, "--ci-policy", path)
@@ -292,13 +420,116 @@ func TestRunWithEveryRepositoryOffSyncsNothingAndCountsThemOff(t *testing.T) {
 		t.Errorf("exit code = %d, want 0; stderr: %s", code, h.stderr)
 	}
 	if h.stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want no per-repository line for repositories at off", h.stdout)
+		t.Errorf("stdout = %q, want no per-repository line for repositories at off with nothing open", h.stdout)
 	}
 	if got, want := h.stderr.String(), "abrosimov: 0 in sync, 0 given a pull request, 0 skipped, 0 failed, 3 off\n"; got != want {
 		t.Errorf("stderr = %q, want %q", got, want)
 	}
-	if got := h.github.count(); got != 0 {
-		t.Errorf("got %d requests for repositories at off, want none", got)
+	if got := fake.writes(); len(got) != 0 {
+		t.Errorf("writes = %v for repositories at off with nothing open, want reads only", got)
+	}
+	wantReads := []string{
+		"GET /repos/abrosimov/alpha", "GET /repos/abrosimov/alpha/pulls",
+		"GET /repos/abrosimov/beta", "GET /repos/abrosimov/beta/pulls",
+		"GET /repos/abrosimov/gamma", "GET /repos/abrosimov/gamma/pulls",
+	}
+	got := fake.seen()
+	slices.Sort(got)
+	if !slices.Equal(got, wantReads) {
+		t.Errorf("requests = %v, want %v", got, wantReads)
+	}
+}
+
+func TestRunWithAnOffRepositoryThatHasAnOpenSyncPullRequestClosesItAndReportsIt(t *testing.T) {
+	repos := allOff("one", "two")
+	repos["one"].pulls = []int{7}
+	h, fake := newOffHarness(t, repos)
+	path := writePolicy(t, testOwner, map[string][3]string{"one": offSetting(), "two": offSetting()})
+
+	code := h.run("--owner", testOwner, "--ci-policy", path)
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0; stderr: %s", code, h.stderr)
+	}
+	want := "abrosimov/one: off: closed stale pull request #7 https://github.com/abrosimov/one/pull/7; deleted " + syncBranchName + "\n"
+	if got := h.stdout.String(); got != want {
+		t.Errorf("stdout = %q, want %q: one line, for the repository that needed something", got, want)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 0 in sync, 0 given a pull request, 0 skipped, 0 failed, 2 off\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	wantWrites := []string{
+		"PATCH /repos/abrosimov/one/pulls/7",
+		"DELETE /repos/abrosimov/one/git/refs/heads/" + syncBranchName,
+	}
+	if got := fake.writes(); !slices.Equal(got, wantWrites) {
+		t.Errorf("writes = %v, want %v", got, wantWrites)
+	}
+}
+
+func TestRunWithOffRepositoriesThatAreArchivedOrGoneReportsNothingAndWritesNothing(t *testing.T) {
+	repos := map[string]*offRepo{"archived": {archived: true, pulls: []int{3}}}
+	h, fake := newOffHarness(t, repos)
+	path := writePolicy(t, testOwner, map[string][3]string{"archived": offSetting(), "gone": offSetting()})
+
+	code := h.run("--owner", testOwner, "--ci-policy", path)
+
+	if code != 0 || h.stdout.Len() != 0 {
+		t.Errorf("exit code = %d, stdout = %q; want 0 and no line", code, h.stdout)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 0 in sync, 0 given a pull request, 0 skipped, 0 failed, 2 off\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	if got := fake.writes(); len(got) != 0 {
+		t.Errorf("writes = %v, want none", got)
+	}
+}
+
+func TestRunWithAnOffRepositoryThatFailsReportsItAndExitsOne(t *testing.T) {
+	tests := []struct {
+		name string
+		repo *offRepo
+		want string
+	}{
+		{"reading refused", &offRepo{readStatus: http.StatusInternalServerError}, "abrosimov/one: failed: "},
+		{"closing refused", &offRepo{pulls: []int{7}, closeStatus: http.StatusForbidden}, "abrosimov/one: failed: "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repos := allOff("two")
+			repos["one"] = tt.repo
+			h, _ := newOffHarness(t, repos)
+			path := writePolicy(t, testOwner, map[string][3]string{"one": offSetting(), "two": offSetting()})
+
+			code := h.run("--owner", testOwner, "--ci-policy", path)
+
+			if code != 1 {
+				t.Errorf("exit code = %d, want 1; stderr: %s", code, h.stderr)
+			}
+			stdout := h.stdout.String()
+			if !strings.HasPrefix(stdout, tt.want) || strings.Count(stdout, "\n") != 1 {
+				t.Errorf("stdout = %q, want one line starting %q", stdout, tt.want)
+			}
+			if strings.Contains(stdout, testToken) {
+				t.Errorf("stdout = %q leaks the token", stdout)
+			}
+			if got, want := h.stderr.String(), "abrosimov: 0 in sync, 0 given a pull request, 0 skipped, 1 failed, 1 off\n"; got != want {
+				t.Errorf("stderr = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRunNamesTheWritePermissionWhenClosingAnOffPullRequestIsRefused(t *testing.T) {
+	repos := allOff()
+	repos["one"] = &offRepo{pulls: []int{7}, closeStatus: http.StatusForbidden}
+	h, _ := newOffHarness(t, repos)
+	path := writePolicy(t, testOwner, map[string][3]string{"one": offSetting()})
+
+	code := h.run("--owner", testOwner, "--ci-policy", path)
+
+	if code != 1 || !strings.Contains(h.stdout.String(), "Pull requests: write") {
+		t.Errorf("exit code = %d, stdout = %q; want 1 and the write permission named", code, h.stdout)
 	}
 }
 
@@ -314,7 +545,7 @@ func TestRunWithNoRepositoriesInThePolicyExitsZero(t *testing.T) {
 }
 
 func TestRunExitsTwoWhenTheSummaryCannotBeWritten(t *testing.T) {
-	h := newHarness(t, testToken)
+	h, _ := newOffHarness(t, allOff("one"))
 	h.env.stderr = refusingWriter{}
 	path := writePolicy(t, testOwner, map[string][3]string{"one": offSetting()})
 
@@ -337,12 +568,13 @@ func TestTallyCountsEachOutcomeAndTakesAnUnknownOneAsFailed(t *testing.T) {
 		workflowsync.OutcomeProposed,
 		workflowsync.OutcomeSkipped, workflowsync.OutcomeSkipped, workflowsync.OutcomeSkipped,
 		workflowsync.OutcomeFailed,
+		workflowsync.OutcomeOff, workflowsync.OutcomeOff,
 		workflowsync.Outcome("something new"), workflowsync.Outcome(""),
 	} {
 		counts.add(outcome)
 	}
 
-	want := tally{inSync: 2, proposed: 1, skipped: 3, failed: 3}
+	want := tally{inSync: 2, proposed: 1, skipped: 3, failed: 3, off: 2}
 	if counts != want {
 		t.Errorf("tally = %+v, want %+v", counts, want)
 	}

@@ -354,7 +354,11 @@ func TestPolicyConfigurationErrorsExitTwo(t *testing.T) {
 		{name: "event is not JSON", mutate: setVar("GITHUB_EVENT_PATH", writeEvent(t, "not json")), want: "parsing the event payload"},
 		{name: "event without a default branch", mutate: setVar("GITHUB_EVENT_PATH", writeEvent(t, `{"repository":{}}`)), want: "default branch"},
 		{name: "event of a different shape", mutate: setVar("GITHUB_EVENT_PATH", writeEvent(t, `[]`)), want: "parsing the event payload"},
-		{name: "workflow that is not YAML", files: map[string]string{ciFile: "name: ci\non: [push\n"}, want: ciFile},
+		{
+			name:  "workflows directory that cannot be listed",
+			files: map[string]string{".github/workflows": "a file, not a directory"},
+			want:  ".github/workflows",
+		},
 		{name: "stray argument", args: []string{"--stage", "gated", "--profile", "taskfile", "--runner", testRunner, "stray"}, want: "Usage:"},
 	}
 	for _, tt := range tests {
@@ -382,6 +386,81 @@ func TestPolicyConfigurationErrorsExitTwo(t *testing.T) {
 				t.Fatalf("a configuration error produced annotations: %q", te.stdout)
 			}
 		})
+	}
+}
+
+func TestPolicyJudgesFilesThatAreNotYAMLByStage(t *testing.T) {
+	const actionFile = ".github/actions/x/action.yml"
+	brokenWorkflow := map[string]string{ciFile: "name: ci\non: [push\n", "Taskfile.yml": taskfile}
+	brokenAction := map[string]string{
+		ciFile:         cleanWorkflow,
+		"Taskfile.yml": taskfile,
+		actionFile:     "name: x\nruns:\n  using: composite\n  steps: [\n",
+	}
+	tests := []struct {
+		name  string
+		files map[string]string
+		file  string
+		stage string
+		code  int
+		level string
+		other string
+	}{
+		{"workflow at synced", brokenWorkflow, ciFile, "synced", exitAccepted, "::warning", "::error"},
+		{"workflow at gated", brokenWorkflow, ciFile, "gated", exitViolations, "::error", "::warning"},
+		{"workflow at strict", brokenWorkflow, ciFile, "strict", exitViolations, "::error", "::warning"},
+		{"action at synced", brokenAction, actionFile, "synced", exitAccepted, "::warning", "::error"},
+		{"action at gated", brokenAction, actionFile, "gated", exitViolations, "::error", "::warning"},
+		{"action at strict", brokenAction, actionFile, "strict", exitViolations, "::error", "::warning"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newPolicyRun(t, tt.files)
+			code, te := p.policy(t, tt.stage)
+			if code != tt.code {
+				t.Fatalf("exit = %d, want %d (stdout %q, stderr %q)", code, tt.code, te.stdout, te.stderr)
+			}
+			annotation := tt.level + " file=" + tt.file + ",title=workflow-syntax::"
+			stdout := te.stdout.String()
+			if strings.Count(stdout, annotation) != 1 {
+				t.Fatalf("stdout lacks exactly one %q:\n%s", annotation, stdout)
+			}
+			if !strings.Contains(stdout, annotation+"parsing "+tt.file) {
+				t.Fatalf("the annotation does not carry the parse error naming the file:\n%s", stdout)
+			}
+			if strings.Contains(stdout, tt.other+" file="+tt.file+",title=workflow-syntax") {
+				t.Fatalf("the violation is annotated at both levels:\n%s", stdout)
+			}
+			result := "reported"
+			if tt.level == "::error" {
+				result = "fails"
+			}
+			row := "| " + result + " | universal | workflow-syntax | " + tt.file + " | parsing " + tt.file
+			if summary := p.summaryText(t); !strings.Contains(summary, row) {
+				t.Fatalf("the step summary lacks a row starting %q:\n%s", row, summary)
+			}
+		})
+	}
+}
+
+func TestPolicyStillJudgesTheOtherFilesBesideOneThatIsNotYAML(t *testing.T) {
+	forbidden := ciWorkflow(pullAndTarget, "build", "", "task build")
+	p := newPolicyRun(t, map[string]string{
+		ciFile:                      forbidden,
+		".github/workflows/bad.yml": "name: ci\non: [push\n",
+		"Taskfile.yml":              taskfile,
+	})
+	code, te := p.policy(t, "gated")
+	if code != exitViolations {
+		t.Fatalf("exit = %d (stdout %q, stderr %q)", code, te.stdout, te.stderr)
+	}
+	for _, want := range []string{
+		"::error file=" + ciFile + ",line=2,title=forbidden-trigger::",
+		"::error file=.github/workflows/bad.yml,title=workflow-syntax::",
+	} {
+		if !strings.Contains(te.stdout.String(), want) {
+			t.Fatalf("stdout lacks %q:\n%s", want, te.stdout)
+		}
 	}
 }
 

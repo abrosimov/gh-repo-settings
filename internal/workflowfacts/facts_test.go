@@ -426,7 +426,7 @@ func TestNormaliseListsWorkflowsAndFiles(t *testing.T) {
 		"Taskfile.yml":                 "version: '3'\n",
 		"sub/Taskfile.yml":             "version: '3'\n",
 	})
-	repo, err := workflowfacts.Normalise(fsys)
+	repo, _, err := workflowfacts.Normalise(fsys)
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
@@ -453,7 +453,7 @@ func TestNormaliseListsWorkflowsAndFiles(t *testing.T) {
 }
 
 func TestNormaliseWithoutWorkflowsDirectory(t *testing.T) {
-	repo, err := workflowfacts.Normalise(mapFS(map[string]string{"Taskfile.yml": "version: '3'\n"}))
+	repo, _, err := workflowfacts.Normalise(mapFS(map[string]string{"Taskfile.yml": "version: '3'\n"}))
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
@@ -466,7 +466,7 @@ func TestNormaliseWithoutWorkflowsDirectory(t *testing.T) {
 }
 
 func TestNormaliseEmptyRepository(t *testing.T) {
-	repo, err := workflowfacts.Normalise(fstest.MapFS{})
+	repo, _, err := workflowfacts.Normalise(fstest.MapFS{})
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
@@ -475,20 +475,71 @@ func TestNormaliseEmptyRepository(t *testing.T) {
 	}
 }
 
-func TestNormaliseFailsOnInvalidYAMLNamingTheFile(t *testing.T) {
+func TestNormaliseReturnsAWorkflowThatIsNotYAMLAsUnparsable(t *testing.T) {
 	fsys := mapFS(map[string]string{
 		".github/workflows/ok.yml":  "name: ci\non: push\njobs: {}\n",
 		".github/workflows/bad.yml": "name: ci\non: [push\n",
 	})
-	repo, err := workflowfacts.Normalise(fsys)
-	if err == nil {
-		t.Fatalf("no error: %+v", repo)
+	repo, unparsable, err := workflowfacts.Normalise(fsys)
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
 	}
-	if repo != nil {
-		t.Fatalf("repository returned with the error: %+v", repo)
+	if repo == nil || len(repo.Workflows) != 1 || repo.Workflows[0].File != ".github/workflows/ok.yml" {
+		t.Fatalf("the good workflow alone is read: %+v", repo)
 	}
-	if !strings.Contains(err.Error(), ".github/workflows/bad.yml") {
-		t.Fatalf("the error does not name the file: %v", err)
+	if len(unparsable) != 1 || unparsable[0].File != ".github/workflows/bad.yml" {
+		t.Fatalf("Unparsable = %+v, want the bad workflow only", unparsable)
+	}
+	if unparsable[0].Err == nil || !strings.Contains(unparsable[0].Err.Error(), ".github/workflows/bad.yml") {
+		t.Fatalf("the error does not name the file: %v", unparsable[0].Err)
+	}
+}
+
+func TestNormaliseWithOnlyParsableFilesHasNoUnparsable(t *testing.T) {
+	fsys := mapFS(map[string]string{
+		".github/workflows/ok.yml":     "name: ci\non: push\njobs: {}\n",
+		".github/actions/a/action.yml": "runs:\n  using: node20\n",
+	})
+	_, unparsable, err := workflowfacts.Normalise(fsys)
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
+	}
+	if unparsable == nil || len(unparsable) != 0 {
+		t.Fatalf("Unparsable = %#v, want an empty non-nil list", unparsable)
+	}
+}
+
+func TestNormaliseReportsEveryUnparsableFileBesideAGoodWorkflow(t *testing.T) {
+	const badWorkflow, badAction = ".github/workflows/bad.yml", ".github/actions/broken/action.yml"
+	const brokenAction = "name: x\nruns:\n  using: composite\n  steps: [\n"
+	fsys := mapFS(map[string]string{
+		".github/workflows/good.yml": "name: ci\non: push\njobs: {}\n",
+		badWorkflow:                  "name: ci\non: [push\n",
+		badAction:                    brokenAction,
+	})
+	repo, unparsable, err := workflowfacts.Normalise(fsys)
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
+	}
+	if len(repo.Workflows) != 1 || repo.Workflows[0].File != ".github/workflows/good.yml" {
+		t.Fatalf("Workflows = %+v, want the good workflow only", repo.Workflows)
+	}
+	files := make([]string, 0, len(unparsable))
+	for _, u := range unparsable {
+		files = append(files, u.File)
+		if u.Err == nil || !strings.Contains(u.Err.Error(), u.File) {
+			t.Fatalf("the error for %s does not name it: %v", u.File, u.Err)
+		}
+	}
+	slices.Sort(files)
+	if want := []string{badAction, badWorkflow}; !slices.Equal(files, want) {
+		t.Fatalf("Unparsable files = %v, want %v", files, want)
+	}
+	if len(repo.Actions) != 0 {
+		t.Fatalf("a broken action is not added: %+v", repo.Actions)
+	}
+	if len(repo.YAMLFiles) != 1 || repo.YAMLFiles[0].File != badAction {
+		t.Fatalf("the broken action file is still scanned for comments: %+v", repo.YAMLFiles)
 	}
 }
 
@@ -496,25 +547,25 @@ func TestNormaliseReportsReadFailures(t *testing.T) {
 	files := map[string]string{".github/workflows/a.yml": "name: ci\non: push\njobs: {}\n"}
 	t.Run("unreadable workflow", func(t *testing.T) {
 		fsys := failingFS{MapFS: mapFS(files), failRead: ".github/workflows/a.yml"}
-		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+		if _, _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
 			t.Fatalf("error = %v, want the disk failure", err)
 		}
 	})
 	t.Run("unlistable workflows directory", func(t *testing.T) {
 		fsys := failingFS{MapFS: mapFS(files), failDir: ".github/workflows"}
-		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+		if _, _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
 			t.Fatalf("error = %v, want the disk failure", err)
 		}
 	})
 	t.Run("unlistable root", func(t *testing.T) {
 		fsys := failingFS{MapFS: mapFS(files), failDir: "."}
-		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+		if _, _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
 			t.Fatalf("error = %v, want the disk failure", err)
 		}
 	})
 	t.Run("unlistable .github", func(t *testing.T) {
 		fsys := failingFS{MapFS: mapFS(files), failDir: ".github"}
-		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+		if _, _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
 			t.Fatalf("error = %v, want the disk failure", err)
 		}
 	})
@@ -675,7 +726,7 @@ runs:
 func TestNormaliseReadsCompositeActions(t *testing.T) {
 	line := func(needle string) int { return lineOf(t, compositeAction, needle) }
 	fsys := mapFS(map[string]string{".github/actions/x/action.yml": compositeAction})
-	repo, err := workflowfacts.Normalise(fsys)
+	repo, _, err := workflowfacts.Normalise(fsys)
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
@@ -726,7 +777,7 @@ func TestNormaliseActionKinds(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			repo, err := workflowfacts.Normalise(mapFS(map[string]string{tt.file: tt.src}))
+			repo, _, err := workflowfacts.Normalise(mapFS(map[string]string{tt.file: tt.src}))
 			if err != nil {
 				t.Fatalf("Normalise: %v", err)
 			}
@@ -740,36 +791,46 @@ func TestNormaliseActionKinds(t *testing.T) {
 	}
 }
 
-func TestNormaliseFailsOnAnActionThatIsNotYAML(t *testing.T) {
+func TestNormaliseReturnsAnActionThatIsNotYAMLAsUnparsable(t *testing.T) {
 	for name, src := range map[string]string{
 		"unclosed flow sequence": "name: x\nruns:\n  using: composite\n  steps: [\n",
 		"tab indentation":        "name: x\nruns:\n\tusing: composite\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			const file = ".github/actions/broken/action.yml"
-			repo, err := workflowfacts.Normalise(mapFS(map[string]string{file: src}))
-			if err == nil {
-				t.Fatalf("no error: %+v", repo)
+			repo, unparsable, err := workflowfacts.Normalise(mapFS(map[string]string{file: src}))
+			if err != nil {
+				t.Fatalf("Normalise: %v", err)
 			}
-			if repo != nil {
-				t.Fatalf("repository returned with the error: %+v", repo)
+			if repo == nil || len(repo.Actions) != 0 {
+				t.Fatalf("a broken action is not added: %+v", repo)
 			}
-			if !strings.Contains(err.Error(), file) {
-				t.Fatalf("the error does not name the action file: %v", err)
+			if len(unparsable) != 1 || unparsable[0].File != file {
+				t.Fatalf("Unparsable = %+v, want the action file", unparsable)
+			}
+			if unparsable[0].Err == nil || !strings.Contains(unparsable[0].Err.Error(), file) {
+				t.Fatalf("the error does not name the action file: %v", unparsable[0].Err)
 			}
 		})
 	}
 }
 
-func TestNormaliseFailsOnACompositeStepThatIsNotAMapping(t *testing.T) {
+func TestNormaliseReturnsACompositeStepThatIsNotAMappingAsUnparsable(t *testing.T) {
 	const file = ".github/actions/c/action.yml"
 	src := "name: x\nruns:\n  using: composite\n  steps:\n    - just a string\n"
-	_, err := workflowfacts.Normalise(mapFS(map[string]string{file: src}))
-	if err == nil {
-		t.Fatal("no error for a step that is a string")
+	repo, unparsable, err := workflowfacts.Normalise(mapFS(map[string]string{file: src}))
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
 	}
-	if !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), "step 1") {
-		t.Fatalf("the error does not name the file and the step: %v", err)
+	if len(repo.Actions) != 0 {
+		t.Fatalf("an action with a broken step is not added: %+v", repo.Actions)
+	}
+	if len(unparsable) != 1 || unparsable[0].File != file {
+		t.Fatalf("Unparsable = %+v, want the action file", unparsable)
+	}
+	msg := unparsable[0].Err.Error()
+	if !strings.Contains(msg, file) || !strings.Contains(msg, "step 1") {
+		t.Fatalf("the error does not name the file and the step: %v", unparsable[0].Err)
 	}
 }
 
@@ -782,7 +843,7 @@ func TestNormaliseScansOtherYAMLFilesForCommentsOnly(t *testing.T) {
 		".github/notes.txt":              "# not yaml by extension",
 		"docs/other.yml":                 "# outside .github",
 	})
-	repo, err := workflowfacts.Normalise(fsys)
+	repo, _, err := workflowfacts.Normalise(fsys)
 	if err != nil {
 		t.Fatalf("a file that is not an action is never parsed: %v", err)
 	}
@@ -810,7 +871,7 @@ func TestNormaliseYAMLFilesExcludeWorkflowsDirectlyUnderTheWorkflowsDirectory(t 
 		".github/workflows/sub/y.yaml": "# nested too\n",
 		".github/actions/a/action.yml": "runs:\n  using: node20\n",
 	})
-	repo, err := workflowfacts.Normalise(fsys)
+	repo, _, err := workflowfacts.Normalise(fsys)
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
@@ -826,7 +887,7 @@ func TestNormaliseYAMLFilesExcludeWorkflowsDirectlyUnderTheWorkflowsDirectory(t 
 }
 
 func TestNormaliseWithoutDotGitHubHasNoActionsOrYAMLFiles(t *testing.T) {
-	repo, err := workflowfacts.Normalise(mapFS(map[string]string{"Taskfile.yml": "version: '3'\n"}))
+	repo, _, err := workflowfacts.Normalise(mapFS(map[string]string{"Taskfile.yml": "version: '3'\n"}))
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
@@ -839,16 +900,31 @@ func TestNormaliseReportsYAMLFileListingAndReadFailures(t *testing.T) {
 	files := map[string]string{".github/actions/a/action.yml": "runs:\n  using: node20\n"}
 	t.Run("unreadable action", func(t *testing.T) {
 		fsys := failingFS{MapFS: mapFS(files), failRead: ".github/actions/a/action.yml"}
-		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+		if _, _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
 			t.Fatalf("error = %v, want the disk failure", err)
 		}
 	})
 	t.Run("unlistable action directory", func(t *testing.T) {
 		fsys := failingFS{MapFS: mapFS(files), failDir: ".github/actions/a"}
-		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+		if _, _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
 			t.Fatalf("error = %v, want the disk failure", err)
 		}
 	})
+}
+
+func TestNormaliseReadFailureBesideUnparsableFileReturnsOnlyTheError(t *testing.T) {
+	files := map[string]string{
+		".github/workflows/bad.yml":    "name: ci\non: [push\n",
+		".github/actions/a/action.yml": "runs:\n  using: node20\n",
+	}
+	fsys := failingFS{MapFS: mapFS(files), failRead: ".github/actions/a/action.yml"}
+	repo, unparsable, err := workflowfacts.Normalise(fsys)
+	if !errors.Is(err, errDisk) {
+		t.Fatalf("error = %v, want the disk failure", err)
+	}
+	if repo != nil || unparsable != nil {
+		t.Fatalf("a read failure returns nothing else: %+v, %+v", repo, unparsable)
+	}
 }
 
 func TestRepositoryAddYAMLFile(t *testing.T) {

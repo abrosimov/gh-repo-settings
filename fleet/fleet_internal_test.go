@@ -258,9 +258,12 @@ func requirePolicyClean(t *testing.T, content []byte) {
 			t.Fatalf("writing %s: %v", path, err)
 		}
 	}
-	repo, err := workflowfacts.Normalise(os.DirFS(root))
+	repo, unparsable, err := workflowfacts.Normalise(os.DirFS(root))
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
+	}
+	if len(unparsable) != 0 {
+		t.Fatalf("the managed baseline has files that are not YAML: %v", unparsable)
 	}
 	repo.Name = "abrosimov/proj"
 	repo.DefaultBranch = "master"

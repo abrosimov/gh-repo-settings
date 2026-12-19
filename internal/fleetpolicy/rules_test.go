@@ -115,6 +115,70 @@ func TestContinueOnErrorRule(t *testing.T) {
 	})
 }
 
+func TestContinueOnErrorRuleCompositeActionSteps(t *testing.T) {
+	const (
+		xFile     = ".github/actions/x/action.yml"
+		composite = "name: x\nruns:\n  using: composite\n  steps:\n    - run: task a\n      shell: bash\n"
+		second    = "    - run: task b\n      shell: bash\n      continue-on-error: "
+	)
+	withSetting := func(value string) string { return composite + second + value + "\n" }
+	line := func(src string) int { return lineOf(t, src, "continue-on-error") }
+	setTrue, setFalse, setExpr := withSetting("true"), withSetting("false"), withSetting("${{ inputs.x }}")
+	firstStep := "name: x\nruns:\n  using: composite\n  steps:\n    - run: task a\n      shell: bash\n      continue-on-error: true\n"
+	bothSteps := composite + "      continue-on-error: false\n" + second + "true\n"
+	tests := []struct {
+		name string
+		file string
+		src  string
+		want []hit
+	}{
+		{"true on the second step", xFile, setTrue, []hit{{xFile, `composite action "./.github/actions/x"`, 9}}},
+		{"false is still a setting", xFile, setFalse, []hit{{xFile, `composite action "./.github/actions/x"`, line(setFalse)}}},
+		{"an expression is still a setting", xFile, setExpr, []hit{{xFile, `composite action "./.github/actions/x"`, line(setExpr)}}},
+		{"the first step", xFile, firstStep, []hit{{xFile, "./.github/actions/x", line(firstStep)}}},
+		{"every step that sets it", xFile, bothSteps, []hit{
+			{xFile, "./.github/actions/x", 7},
+			{xFile, "./.github/actions/x", 10},
+		}},
+		{"no setting", xFile, composite, nil},
+		{"an action.yaml at .github names the .github directory", ".github/action.yaml",
+			"name: x\nruns:\n  using: composite\n  steps:\n    - run: task a\n      shell: bash\n      continue-on-error: true\n",
+			[]hit{{".github/action.yaml", `composite action "./.github"`, 7}}},
+		{"a node action", xFile, "name: x\nruns:\n  using: node20\n  main: index.js\n", nil},
+		{"a docker action", xFile, "name: x\nruns:\n  using: docker\n  image: Dockerfile\n", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			violations := evaluate(t, repoSpec{files: map[string]string{tt.file: tt.src}})
+			requireHits(t, violations, "continue-on-error", tt.want)
+			for _, v := range violationsOf(violations, "continue-on-error") {
+				if v.Group != fleetpolicy.GroupUniversal {
+					t.Fatalf("continue-on-error is a universal rule, got group %q for %+v", v.Group, v)
+				}
+			}
+		})
+	}
+}
+
+func TestContinueOnErrorRuleCompositeActionStepFacts(t *testing.T) {
+	const file = ".github/actions/x/action.yml"
+	spec := repoSpec{actions: []workflowfacts.Action{{
+		File: file,
+		Steps: []workflowfacts.Step{
+			{Run: actionValue("task a", 5), Line: 5},
+			{Run: actionValue("task b", 7), ContinueOnError: actionValue("true", 9), Line: 7},
+		},
+	}}}
+	violations := violationsOf(evaluate(t, spec), "continue-on-error")
+	if len(violations) != 1 {
+		t.Fatalf("want one violation:\n%s", describe(violations))
+	}
+	if v := violations[0]; v.File != file || v.Line != 9 || v.Group != fleetpolicy.GroupUniversal ||
+		!strings.Contains(v.Message, "./.github/actions/x") {
+		t.Fatalf("unexpected violation %+v", v)
+	}
+}
+
 func permissionsJob(job, permissions string) string {
 	return "name: ci\non: push\njobs:\n  " + job + ":\n    runs-on: ubuntu-latest\n" + permissions + "    steps:\n      - run: task build\n"
 }

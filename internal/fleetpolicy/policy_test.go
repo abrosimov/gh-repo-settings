@@ -51,9 +51,12 @@ func (s repoSpec) load(t *testing.T) *workflowfacts.Repository {
 	for name, content := range s.files {
 		fsys[name] = &fstest.MapFile{Data: []byte(content)}
 	}
-	repo, err := workflowfacts.Normalise(fsys)
+	repo, unparsable, err := workflowfacts.Normalise(fsys)
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
+	}
+	if len(unparsable) != 0 {
+		t.Fatalf("the fixture has files that are not YAML: %v", unparsable)
 	}
 	repo.Actions = append(repo.Actions, s.actions...)
 	repo.Name = cmpOr(s.name, defaultRepo)
@@ -275,6 +278,43 @@ func TestEvaluateIsIndependentBetweenRepositories(t *testing.T) {
 	}
 	if len(violations) != 0 {
 		t.Fatalf("a violation leaked from the previous repository:\n%s", describe(violations))
+	}
+}
+
+func TestSyntaxViolations(t *testing.T) {
+	errWorkflow := errors.New("parsing .github/workflows/bad.yml: line 2: unclosed flow sequence")
+	errAction := errors.New("parsing .github/actions/x/action.yml: yaml: line 5: did not find expected node content")
+	violations := fleetpolicy.SyntaxViolations([]workflowfacts.Unparsable{
+		{File: ".github/workflows/bad.yml", Err: errWorkflow},
+		{File: ".github/actions/x/action.yml", Err: errAction},
+	})
+	want := []fleetpolicy.Violation{
+		{Rule: "workflow-syntax", File: ".github/workflows/bad.yml", Message: errWorkflow.Error(), Group: fleetpolicy.GroupUniversal},
+		{Rule: "workflow-syntax", File: ".github/actions/x/action.yml", Message: errAction.Error(), Group: fleetpolicy.GroupUniversal},
+	}
+	if !slices.Equal(violations, want) {
+		t.Fatalf("SyntaxViolations = %+v, want %+v", violations, want)
+	}
+	for _, v := range violations {
+		if v.Line != 0 {
+			t.Fatalf("a file that is not YAML has no line, got %d for %s", v.Line, v.File)
+		}
+	}
+}
+
+func TestSyntaxViolationsOfNothingIsEmpty(t *testing.T) {
+	for name, in := range map[string][]workflowfacts.Unparsable{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			if got := fleetpolicy.SyntaxViolations(in); len(got) != 0 {
+				t.Fatalf("SyntaxViolations(%s) = %+v, want none", name, got)
+			}
+		})
+	}
+}
+
+func TestSyntaxViolationRuleNameIsExported(t *testing.T) {
+	if fleetpolicy.RuleWorkflowSyntax != "workflow-syntax" {
+		t.Fatalf("RuleWorkflowSyntax = %q", fleetpolicy.RuleWorkflowSyntax)
 	}
 }
 

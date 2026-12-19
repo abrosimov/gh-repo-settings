@@ -5,6 +5,11 @@ locals {
 
   # Built-in repository role id of Admin.
   admin_repository_role_id = 5
+
+  # The managed workflow .github/workflows/baseline.yml reports this check;
+  # it is required once the fleet CI policy gates the repository.
+  baseline_check  = "baseline"
+  required_checks = contains(["gated", "strict"], var.ci_stage) ? distinct(concat(var.required_checks, [local.baseline_check])) : var.required_checks
 }
 
 resource "github_repository_ruleset" "baseline" {
@@ -68,7 +73,7 @@ resource "github_repository_ruleset" "baseline" {
     # workflow reports these checks, which would block every merge.
     required_status_checks {
       dynamic "required_check" {
-        for_each = var.required_checks
+        for_each = local.required_checks
 
         content {
           context        = required_check.value

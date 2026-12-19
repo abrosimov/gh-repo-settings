@@ -75,10 +75,8 @@ locals {
       visibility  = "public"
       description = "Unified GitHub repository and organisation settings for abrosimov and abrosimov-tech, managed with OpenTofu"
     }
-    "go-devtools" = {}
-    "go-kdl2"     = {}
-    "go-provider" = {}
-    "grpcApp"     = {}
+    "go-kdl2" = {}
+    "grpcApp" = {}
     # Written to only by goreleaser in the repositories whose casks it holds,
     # so its CI only lints its workflows.
     "homebrew-tap" = {

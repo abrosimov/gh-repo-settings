@@ -23,23 +23,37 @@ const (
 	ruleBaseline = "baseline"
 	ruleParse    = "workflow-syntax"
 
-	verdictFails    = "fails"
-	verdictReported = "reported"
+	verdictFails         = "fails"
+	verdictReported      = "reported"
+	verdictDriftReported = "reported as drift"
 
 	scratchDirMode  = 0o700
 	scratchFileMode = 0o600
 )
 
 type WorkflowChecker struct {
-	engine *fleetpolicy.Engine
+	engine              *fleetpolicy.Engine
+	reportBaselineDrift bool
 }
 
-func NewWorkflowChecker(ctx context.Context) (*WorkflowChecker, error) {
+type CheckerOption func(*WorkflowChecker)
+
+// ReportBaselineDrift makes a violation of the baseline rule reported only, whatever the stage: before an
+// apply, the default branch still carries the rendering workflow-sync replaces after it.
+func ReportBaselineDrift() CheckerOption {
+	return func(w *WorkflowChecker) { w.reportBaselineDrift = true }
+}
+
+func NewWorkflowChecker(ctx context.Context, options ...CheckerOption) (*WorkflowChecker, error) {
 	engine, err := fleetpolicy.NewEngine(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &WorkflowChecker{engine: engine}, nil
+	checker := &WorkflowChecker{engine: engine}
+	for _, option := range options {
+		option(checker)
+	}
+	return checker, nil
 }
 
 // Check applies the fleet CI policy and the baseline rule to the snapshot of a repository at the
@@ -64,13 +78,32 @@ func (w *WorkflowChecker) Check(ctx context.Context, repo *Repository, snapshot 
 	fullName := repo.Owner + "/" + repo.Name
 	result := make([]Violation, 0, len(violations))
 	for i := range violations {
-		result = append(result, toViolation(fullName, entry.Setting.Stage, &violations[i]))
+		result = append(result, w.toViolation(fullName, entry.Setting.Stage, &violations[i]))
 	}
 	return result, nil
 }
 
-// normalise builds the facts the policy reads; a workflow that is not YAML at all is a violation of its
-// own, since nothing else can be read of it.
+func (w *WorkflowChecker) toViolation(fullName string, stage fleetpolicy.Stage, v *fleetpolicy.Violation) Violation {
+	fails := stage.Fails(v.Group)
+	verdict := verdictReported
+	switch {
+	case fails && w.reportBaselineDrift && v.Rule == ruleBaseline:
+		fails, verdict = false, verdictDriftReported
+	case fails:
+		verdict = verdictFails
+	default:
+	}
+	return Violation{
+		Repository: fullName,
+		Rule:       RuleWorkflowPolicy,
+		Detail: fmt.Sprintf("%s at stage %s: %s rule %s: %s: %s",
+			verdict, stage, v.Group, v.Rule, location(v), v.Message),
+		Reported: !fails,
+	}
+}
+
+// normalise builds the facts the policy reads; a workflow or action file that is not YAML at all is a
+// violation of its own, since nothing else can be read of it.
 func normalise(repo *Repository, snapshot *WorkflowSnapshot) (*workflowfacts.Repository, []fleetpolicy.Violation) {
 	files := slices.Clone(snapshot.Files)
 	slices.Sort(files)
@@ -79,23 +112,33 @@ func normalise(repo *Repository, snapshot *WorkflowSnapshot) (*workflowfacts.Rep
 		DefaultBranch: repo.DefaultBranch,
 		Files:         files,
 		Workflows:     make([]workflowfacts.Workflow, 0, len(snapshot.Workflows)),
+		Actions:       []workflowfacts.Action{},
+		YAMLFiles:     make([]workflowfacts.YAMLFile, 0, len(snapshot.OtherYAML)),
 		Lint:          []workflowfacts.Finding{},
 	}
 	var violations []fleetpolicy.Violation
 	for _, file := range snapshot.Workflows {
 		workflow, err := workflowfacts.NormaliseWorkflow(file.Path, file.Content)
 		if err != nil {
-			violations = append(violations, fleetpolicy.Violation{
-				Rule: ruleParse, File: file.Path, Message: err.Error(), Group: fleetpolicy.GroupUniversal,
-			})
+			violations = append(violations, parseViolation(file.Path, err))
 			continue
 		}
 		facts.Workflows = append(facts.Workflows, *workflow)
 	}
+	for _, file := range snapshot.OtherYAML {
+		if err := facts.AddYAMLFile(file.Path, file.Content); err != nil {
+			violations = append(violations, parseViolation(file.Path, err))
+		}
+	}
 	return facts, violations
 }
 
-// lint writes the workflows to a scratch directory, because actionlint reads files from disk.
+func parseViolation(file string, err error) fleetpolicy.Violation {
+	return fleetpolicy.Violation{Rule: ruleParse, File: file, Message: err.Error(), Group: fleetpolicy.GroupUniversal}
+}
+
+// lint writes the workflows and the other YAML files under .github to a scratch directory, because
+// actionlint reads files from disk, local action metadata included.
 func lint(snapshot *WorkflowSnapshot, runner string) (findings []workflowfacts.Finding, err error) {
 	dir, err := os.MkdirTemp("", "repo-conformance-*")
 	if err != nil {
@@ -106,14 +149,14 @@ func lint(snapshot *WorkflowSnapshot, runner string) (findings []workflowfacts.F
 			err = errors.Join(err, fmt.Errorf("removing the scratch directory: %w", removeErr))
 		}
 	}()
-	if err := writeWorkflows(dir, snapshot.Workflows); err != nil {
+	if err := writeFiles(dir, slices.Concat(snapshot.Workflows, snapshot.OtherYAML)); err != nil {
 		return nil, err
 	}
 	return workflowfacts.Lint(dir, runner)
 }
 
-// writeWorkflows writes through an os.Root, so no file name GitHub reports can leave the directory.
-func writeWorkflows(dir string, workflows []github.File) (err error) {
+// writeFiles writes through an os.Root, so no file name GitHub reports can leave the directory.
+func writeFiles(dir string, files []github.File) (err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("opening the scratch directory: %w", err)
@@ -126,7 +169,11 @@ func writeWorkflows(dir string, workflows []github.File) (err error) {
 	if err := root.MkdirAll(filepath.FromSlash(workflowfacts.WorkflowsDir), scratchDirMode); err != nil {
 		return fmt.Errorf("creating %s in the scratch directory: %w", workflowfacts.WorkflowsDir, err)
 	}
-	for _, file := range workflows {
+	for _, file := range files {
+		dir := filepath.Dir(filepath.FromSlash(file.Path))
+		if err := root.MkdirAll(dir, scratchDirMode); err != nil {
+			return fmt.Errorf("creating %s in the scratch directory: %w", dir, err)
+		}
 		if err := root.WriteFile(filepath.FromSlash(file.Path), file.Content, scratchFileMode); err != nil {
 			return fmt.Errorf("writing %s to the scratch directory: %w", file.Path, err)
 		}
@@ -150,20 +197,6 @@ func baselineViolation(snapshot *WorkflowSnapshot, baseline *fleet.Workflow) *fl
 	v.Message = "missing: workflow-sync adds the rendering of fleet/baseline.yml.tmpl for the repository's stage, " +
 		"profile and runner, sha256 " + baseline.SHA256
 	return v
-}
-
-func toViolation(fullName string, stage fleetpolicy.Stage, v *fleetpolicy.Violation) Violation {
-	verdict := verdictReported
-	if stage.Fails(v.Group) {
-		verdict = verdictFails
-	}
-	return Violation{
-		Repository: fullName,
-		Rule:       RuleWorkflowPolicy,
-		Detail: fmt.Sprintf("%s at stage %s: %s rule %s: %s: %s",
-			verdict, stage, v.Group, v.Rule, location(v), v.Message),
-		Reported: !stage.Fails(v.Group),
-	}
 }
 
 func location(v *fleetpolicy.Violation) string {

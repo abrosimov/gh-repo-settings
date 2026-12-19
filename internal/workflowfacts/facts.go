@@ -1,6 +1,7 @@
-// Package workflowfacts turns a repository's GitHub Actions workflows into the facts the fleet CI policy
-// evaluates. Workflow semantics come from actionlint's parser; the YAML node tree is read only for the
-// anchors and aliases actionlint resolves away, and the raw lines only for comments.
+// Package workflowfacts turns a repository's GitHub Actions workflows and local actions into the facts the
+// fleet CI policy evaluates. Workflow semantics come from actionlint's parser; the YAML node tree is read
+// for the anchors and aliases actionlint resolves away and for composite action steps, and the raw lines
+// only for comments.
 package workflowfacts
 
 import (
@@ -18,7 +19,10 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-const WorkflowsDir = ".github/workflows"
+const (
+	dotGitHub    = ".github"
+	WorkflowsDir = dotGitHub + "/workflows"
+)
 
 const (
 	AnchorDefinition = "anchor"
@@ -32,12 +36,15 @@ var errUnparsable = errors.New("not parsable as YAML")
 var commentPattern = regexp.MustCompile(`(?:^|\s)(#.*)$`)
 
 // Repository is the input document of the policy. Name is owner/name; Files lists the entries of the
-// repository root and of .github, as paths relative to the root.
+// repository root and of .github, as paths relative to the root. YAMLFiles holds every other .yml and
+// .yaml file under .github, at any depth, and Actions the local actions among them.
 type Repository struct {
 	Name          string     `json:"name"`
 	DefaultBranch string     `json:"default_branch"`
 	Files         []string   `json:"files"`
 	Workflows     []Workflow `json:"workflows"`
+	Actions       []Action   `json:"actions"`
+	YAMLFiles     []YAMLFile `json:"yaml_files"`
 	Lint          []Finding  `json:"lint"`
 }
 
@@ -45,10 +52,28 @@ type Workflow struct {
 	File         string       `json:"file"`
 	DefaultShell *Value       `json:"default_shell,omitempty"`
 	Permissions  *Permissions `json:"permissions,omitempty"`
+	Env          *Env         `json:"env,omitempty"`
 	Triggers     []Trigger    `json:"triggers"`
 	Jobs         []Job        `json:"jobs"`
 	Anchors      []Anchor     `json:"anchors"`
 	Comments     []Comment    `json:"comments"`
+}
+
+// Action is a local action defined by an action.yml or action.yaml; Steps are set only for a composite one.
+type Action struct {
+	File  string `json:"file"`
+	Steps []Step `json:"steps"`
+}
+
+type YAMLFile struct {
+	File     string    `json:"file"`
+	Comments []Comment `json:"comments"`
+}
+
+// Env is an env: block: the variables it names or, when the whole block is one expression, that expression.
+type Env struct {
+	Expression *Value  `json:"expression,omitempty"`
+	Vars       []Value `json:"vars"`
 }
 
 type Value struct {
@@ -68,8 +93,10 @@ type PermissionScope struct {
 	Line   int    `json:"line"`
 }
 
-// Trigger is one event under on:. A filter is nil when the workflow does not declare it.
+// Trigger is one event under on:. A filter is nil when the workflow does not declare it; Types holds the
+// activity types listed under types:, at the line of the first.
 type Trigger struct {
+	Types          *Filter `json:"types,omitempty"`
 	Branches       *Filter `json:"branches,omitempty"`
 	BranchesIgnore *Filter `json:"branches_ignore,omitempty"`
 	Tags           *Filter `json:"tags,omitempty"`
@@ -85,14 +112,19 @@ type Filter struct {
 	Line     int      `json:"line"`
 }
 
-// Job is one job of a workflow. Uses is set for a job that calls a reusable workflow.
+// Job is one job of a workflow. Uses is set for a job that calls a reusable workflow; ContainerEnv is the
+// env: of its container, which the run steps executed in that container inherit.
 type Job struct {
 	ID              string       `json:"id"`
 	Name            string       `json:"name,omitempty"`
 	Uses            string       `json:"uses,omitempty"`
+	If              *Value       `json:"if,omitempty"`
 	DefaultShell    *Value       `json:"default_shell,omitempty"`
 	ContinueOnError *Value       `json:"continue_on_error,omitempty"`
 	Permissions     *Permissions `json:"permissions,omitempty"`
+	Env             *Env         `json:"env,omitempty"`
+	ContainerEnv    *Env         `json:"container_env,omitempty"`
+	Needs           []string     `json:"needs,omitempty"`
 	Steps           []Step       `json:"steps"`
 	Line            int          `json:"line"`
 }
@@ -101,6 +133,7 @@ type Step struct {
 	Run             *Value `json:"run,omitempty"`
 	Shell           *Value `json:"shell,omitempty"`
 	ContinueOnError *Value `json:"continue_on_error,omitempty"`
+	Env             *Env   `json:"env,omitempty"`
 	Uses            string `json:"uses,omitempty"`
 	Line            int    `json:"line"`
 }
@@ -125,8 +158,9 @@ type Finding struct {
 	Column  int    `json:"column"`
 }
 
-// Normalise reads the workflows directly under .github/workflows and the entries of the root and of
-// .github. Name, DefaultBranch and Lint are left for the caller, which knows the repository and the runner.
+// Normalise reads the workflows directly under .github/workflows, every other YAML file under .github and
+// the entries of the root and of .github. Name, DefaultBranch and Lint are left for the caller, which
+// knows the repository and the runner.
 func Normalise(fsys fs.FS) (*Repository, error) {
 	files, err := repositoryFiles(fsys)
 	if err != nil {
@@ -136,7 +170,13 @@ func Normalise(fsys fs.FS) (*Repository, error) {
 	if err != nil {
 		return nil, err
 	}
-	repo := &Repository{Files: files, Workflows: make([]Workflow, 0, len(paths)), Lint: []Finding{}}
+	repo := &Repository{
+		Files:     files,
+		Workflows: make([]Workflow, 0, len(paths)),
+		Actions:   []Action{},
+		YAMLFiles: []YAMLFile{},
+		Lint:      []Finding{},
+	}
 	for _, p := range paths {
 		content, err := fs.ReadFile(fsys, p)
 		if err != nil {
@@ -148,7 +188,25 @@ func Normalise(fsys fs.FS) (*Repository, error) {
 		}
 		repo.Workflows = append(repo.Workflows, *workflow)
 	}
+	if err := addOtherYAMLFiles(fsys, repo); err != nil {
+		return nil, err
+	}
 	return repo, nil
+}
+
+// AddYAMLFile adds a .yml or .yaml file under .github that is not a workflow GitHub runs: its comments and,
+// for an action.yml or action.yaml, the action it defines. It fails only when an action file is not YAML.
+func (r *Repository) AddYAMLFile(file string, content []byte) error {
+	r.YAMLFiles = append(r.YAMLFiles, YAMLFile{File: file, Comments: comments(content)})
+	if base := path.Base(file); base != "action.yml" && base != "action.yaml" {
+		return nil
+	}
+	action, err := normaliseAction(file, content)
+	if err != nil {
+		return err
+	}
+	r.Actions = append(r.Actions, *action)
+	return nil
 }
 
 // WorkflowFiles lists the .yml and .yaml files directly under .github/workflows, the ones GitHub runs.
@@ -163,7 +221,7 @@ func WorkflowFiles(fsys fs.FS) ([]string, error) {
 	paths := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || (!strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml")) {
+		if entry.IsDir() || !isYAML(name) {
 			continue
 		}
 		paths = append(paths, path.Join(WorkflowsDir, name))
@@ -190,6 +248,7 @@ func NormaliseWorkflow(file string, content []byte) (*Workflow, error) {
 		File:         file,
 		DefaultShell: defaultShell(parsed.Defaults),
 		Permissions:  permissions(parsed.Permissions),
+		Env:          env(parsed.Env),
 		Triggers:     triggers(parsed.On),
 		Jobs:         jobs(parsed.Jobs),
 		Anchors:      anchors(&root, []Anchor{}),
@@ -199,7 +258,7 @@ func NormaliseWorkflow(file string, content []byte) (*Workflow, error) {
 
 func repositoryFiles(fsys fs.FS) ([]string, error) {
 	files := []string{}
-	for _, dir := range []string{".", ".github"} {
+	for _, dir := range []string{".", dotGitHub} {
 		entries, err := fs.ReadDir(fsys, dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -212,6 +271,30 @@ func repositoryFiles(fsys fs.FS) ([]string, error) {
 		}
 	}
 	return files, nil
+}
+
+// addOtherYAMLFiles adds the .yml and .yaml files under .github, at any depth, other than the workflows.
+func addOtherYAMLFiles(fsys fs.FS, repo *Repository) error {
+	return fs.WalkDir(fsys, dotGitHub, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if p == dotGitHub && errors.Is(err, fs.ErrNotExist) {
+				return fs.SkipAll
+			}
+			return fmt.Errorf("listing %s: %w", p, err)
+		}
+		if entry.IsDir() || !isYAML(p) || path.Dir(p) == WorkflowsDir {
+			return nil
+		}
+		content, readErr := fs.ReadFile(fsys, p)
+		if readErr != nil {
+			return fmt.Errorf("reading %s: %w", p, readErr)
+		}
+		return repo.AddYAMLFile(p, content)
+	})
+}
+
+func isYAML(name string) bool {
+	return strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".yaml")
 }
 
 func value(s *actionlint.String) *Value {
@@ -274,6 +357,7 @@ func triggers(events []actionlint.Event) []Trigger {
 		switch e := event.(type) {
 		case *actionlint.WebhookEvent:
 			trigger.Line = line(e.Pos)
+			trigger.Types = types(e.Types)
 			trigger.Branches = filter(e.Branches)
 			trigger.BranchesIgnore = filter(e.BranchesIgnore)
 			trigger.Tags = filter(e.Tags)
@@ -311,6 +395,32 @@ func filter(f *actionlint.WebhookEventFilter) *Filter {
 	return result
 }
 
+func types(values []*actionlint.String) *Filter {
+	if len(values) == 0 {
+		return nil
+	}
+	result := &Filter{Patterns: make([]string, 0, len(values)), Line: line(values[0].Pos)}
+	for _, v := range values {
+		result.Patterns = append(result.Patterns, v.Value)
+	}
+	return result
+}
+
+func env(e *actionlint.Env) *Env {
+	if e == nil {
+		return nil
+	}
+	result := &Env{Expression: value(e.Expression), Vars: make([]Value, 0, len(e.Vars))}
+	for _, v := range e.Vars {
+		if v == nil || v.Name == nil {
+			continue
+		}
+		result.Vars = append(result.Vars, Value{Value: v.Name.Value, Line: line(v.Name.Pos)})
+	}
+	slices.SortFunc(result.Vars, func(a, b Value) int { return strings.Compare(a.Value, b.Value) })
+	return result
+}
+
 func jobs(parsed map[string]*actionlint.Job) []Job {
 	result := make([]Job, 0, len(parsed))
 	for _, j := range parsed {
@@ -319,9 +429,11 @@ func jobs(parsed map[string]*actionlint.Job) []Job {
 		}
 		job := Job{
 			ID:              j.ID.Value,
+			If:              value(j.If),
 			DefaultShell:    defaultShell(j.Defaults),
 			ContinueOnError: boolValue(j.ContinueOnError),
 			Permissions:     permissions(j.Permissions),
+			Env:             env(j.Env),
 			Steps:           steps(j.Steps),
 			Line:            line(j.Pos),
 		}
@@ -330,6 +442,14 @@ func jobs(parsed map[string]*actionlint.Job) []Job {
 		}
 		if j.WorkflowCall != nil && j.WorkflowCall.Uses != nil {
 			job.Uses = j.WorkflowCall.Uses.Value
+		}
+		if j.Container != nil {
+			job.ContainerEnv = env(j.Container.Env)
+		}
+		for _, need := range j.Needs {
+			if need != nil {
+				job.Needs = append(job.Needs, need.Value)
+			}
 		}
 		result = append(result, job)
 	}
@@ -343,7 +463,7 @@ func steps(parsed []*actionlint.Step) []Step {
 		if s == nil {
 			continue
 		}
-		step := Step{ContinueOnError: boolValue(s.ContinueOnError), Line: line(s.Pos)}
+		step := Step{ContinueOnError: boolValue(s.ContinueOnError), Env: env(s.Env), Line: line(s.Pos)}
 		switch exec := s.Exec.(type) {
 		case *actionlint.ExecRun:
 			step.Run = value(exec.Run)

@@ -159,7 +159,8 @@ func usage(flags *flag.FlagSet) {
 		"Keeps " + conformance.BaselinePath + " of every repository the CI policy names past the off stage, other\n" +
 		"than archived, forked or empty ones, equal to its rendering of fleet/baseline.yml.tmpl: where it differs,\n" +
 		"brings the branch " + workflowsync.SyncBranch + " to the default branch plus one commit GitHub signs, opens\n" +
-		"a pull request from it unless one is open, and turns on auto-merge with a merge commit.\n" +
+		"a pull request from it unless one is open, and turns on auto-merge with a merge commit. Where it is\n" +
+		"equal, closes any pull request still open from " + workflowsync.SyncBranch + " and deletes the branch.\n" +
 		"Prints one line per repository. Uses the token in GITHUB_TOKEN, which needs write access to Contents,\n" +
 		"Pull requests and Workflows. Exits 1 when a repository failed, 2 when nothing could be done.\n\nFlags:\n"
 	if _, err := io.WriteString(flags.Output(), text); err != nil {

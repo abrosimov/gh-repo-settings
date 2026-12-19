@@ -162,6 +162,9 @@ func (c *Client) CreateCommitOnBranch(ctx context.Context, change *BranchChange)
 	if err != nil {
 		return "", RequireWritePermission(err, PermissionContents)
 	}
+	if data.CreateCommitOnBranch.Commit.Oid == "" {
+		return "", fmt.Errorf("%s: %w: the response carries no commit", operation, ErrGraphQL)
+	}
 	return data.CreateCommitOnBranch.Commit.Oid, nil
 }
 

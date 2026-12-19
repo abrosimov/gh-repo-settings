@@ -29,7 +29,7 @@ type stageRow struct {
 // checkWorkflows adds the workflow violations of every checked repository past the off stage to the
 // result, and returns the checked repositories below strict, sorted by name.
 func checkWorkflows(ctx context.Context, client *conformance.GitHubClient, repositories []conformance.Repository,
-	entries cipolicy.Entries, result *conformance.Result,
+	entries cipolicy.Entries, result *conformance.Result, options ...conformance.CheckerOption,
 ) ([]stageRow, error) {
 	var checker *conformance.WorkflowChecker
 	var belowStrict []stageRow
@@ -52,7 +52,7 @@ func checkWorkflows(ctx context.Context, client *conformance.GitHubClient, repos
 		}
 		if checker == nil {
 			var err error
-			if checker, err = conformance.NewWorkflowChecker(ctx); err != nil {
+			if checker, err = conformance.NewWorkflowChecker(ctx, options...); err != nil {
 				return nil, err
 			}
 		}

@@ -27,7 +27,17 @@ const (
 	requestTimeout = 20 * time.Second
 )
 
-var errTokenUnset = errors.New("GITHUB_TOKEN is not set: export a token that can read the owner's repositories")
+var (
+	errTokenUnset  = errors.New("GITHUB_TOKEN is not set: export a token that can read the owner's repositories")
+	errPolicyEmpty = errors.New("--ci-policy names no file: give the policy file, or leave the flag out to check no workflows")
+)
+
+type options struct {
+	owner       string
+	policyPath  string
+	onlyGate    bool
+	reportDrift bool
+}
 
 type environment struct {
 	stdout     io.Writer
@@ -51,29 +61,14 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, env *environment) int {
-	flags := flag.NewFlagSet(programName, flag.ContinueOnError)
-	flags.SetOutput(env.stderr)
-	flags.Usage = func() { usage(flags) }
-	owner := flags.String("owner", defaultOwner, "GitHub user or organisation whose repositories are checked")
-	onlyGate := flags.Bool("only-gate", false,
-		"check only that a GitHub Actions job reports every required check, not the licence or community health files")
-	policyPath := flags.String("ci-policy", "",
-		"file holding the owner's fleet CI policy, the ci_policy output of its OpenTofu stack; "+
-			"checks the workflows of every repository the policy reaches")
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitConforms
-		}
-		return exitError
-	}
-	if flags.NArg() != 0 {
-		usage(flags)
-		return exitError
+	opts, code := parseFlags(args, env.stderr)
+	if opts == nil {
+		return code
 	}
 	var entries cipolicy.Entries
-	if *policyPath != "" {
+	if opts.policyPath != "" {
 		var err error
-		if entries, err = loadPolicy(*policyPath, *owner); err != nil {
+		if entries, err = loadPolicy(opts.policyPath, opts.owner); err != nil {
 			return fail(env.stderr, err)
 		}
 	}
@@ -83,24 +78,66 @@ func run(ctx context.Context, args []string, env *environment) int {
 		return fail(env.stderr, errTokenUnset)
 	}
 	client := conformance.NewGitHubClient(env.httpClient, env.endpoint, token, env.backoff)
-	repositories, err := client.Repositories(ctx, *owner)
+	repositories, err := client.Repositories(ctx, opts.owner)
 	if err != nil {
 		return fail(env.stderr, err)
 	}
 
 	check := conformance.Check
-	if *onlyGate {
+	if opts.onlyGate {
 		check = conformance.CheckGate
 	}
 	result := check(repositories)
-	if *policyPath == "" {
-		return finish(env, *owner, &result)
+	if opts.policyPath == "" {
+		return finish(env, opts.owner, &result)
 	}
-	belowStrict, err := checkWorkflows(ctx, client, repositories, entries, &result)
+	var checkerOptions []conformance.CheckerOption
+	if opts.reportDrift {
+		checkerOptions = append(checkerOptions, conformance.ReportBaselineDrift())
+	}
+	belowStrict, err := checkWorkflows(ctx, client, repositories, entries, &result, checkerOptions...)
 	if err != nil {
 		return fail(env.stderr, err)
 	}
-	return finishWithPolicy(env, *owner, &result, belowStrict)
+	return finishWithPolicy(env, opts.owner, &result, belowStrict)
+}
+
+// parseFlags returns the options, or nil and the exit code when the run ends here: 0 for --help, 2 for bad
+// arguments.
+func parseFlags(args []string, stderr io.Writer) (parsed *options, code int) {
+	opts := &options{}
+	flags := flag.NewFlagSet(programName, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { usage(flags) }
+	flags.StringVar(&opts.owner, "owner", defaultOwner, "GitHub user or organisation whose repositories are checked")
+	flags.BoolVar(&opts.onlyGate, "only-gate", false,
+		"check only that a GitHub Actions job reports every required check, not the licence or community health files")
+	flags.StringVar(&opts.policyPath, "ci-policy", "",
+		"file holding the owner's fleet CI policy, the ci_policy output of its OpenTofu stack; "+
+			"checks the workflows of every repository the policy reaches")
+	flags.BoolVar(&opts.reportDrift, "report-baseline-drift", false,
+		"with --ci-policy, report a "+conformance.BaselinePath+" that differs from its rendering or is missing, "+
+			"never failing on it whatever the stage")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil, exitConforms
+		}
+		return nil, exitError
+	}
+	if flags.NArg() != 0 {
+		usage(flags)
+		return nil, exitError
+	}
+	if opts.policyPath == "" && isSet(flags, "ci-policy") {
+		return nil, fail(stderr, errPolicyEmpty)
+	}
+	return opts, exitConforms
+}
+
+func isSet(flags *flag.FlagSet, name string) bool {
+	set := false
+	flags.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
 
 // loadPolicy renders the baseline workflow of every repository past the off stage, so a placeholder
@@ -154,7 +191,7 @@ func printViolations(w io.Writer, result *conformance.Result) error {
 }
 
 func usage(flags *flag.FlagSet) {
-	text := "Usage: " + programName + " [--owner LOGIN] [--only-gate] [--ci-policy FILE]\n\n" +
+	text := "Usage: " + programName + " [--owner LOGIN] [--only-gate] [--ci-policy FILE] [--report-baseline-drift]\n\n" +
 		"Fails when a non-fork, non-archived repository of the owner is not licensed under " + conformance.RequiredLicence + "\n" +
 		"or carries community health files of its own instead of the defaults from its " + conformance.DefaultsRepository +
 		" repository,\n" +
@@ -163,6 +200,9 @@ func usage(flags *flag.FlagSet) {
 		"With --ci-policy, also checks the workflows of every repository past the off stage against the fleet\n" +
 		"CI policy and " + conformance.BaselinePath + " against its rendering; a violation fails where the\n" +
 		"repository's stage fails its group and is reported otherwise. Lists the repositories below strict.\n" +
+		"With --report-baseline-drift, a " + conformance.BaselinePath + " that differs from its rendering or is\n" +
+		"missing is reported and never fails: a pull request's plan renders the change it proposes, which\n" +
+		"workflow-sync carries to each repository only after the apply on the default branch.\n" +
 		"Reads GitHub with the token in GITHUB_TOKEN, which needs read access to Metadata, Contents, Actions\n" +
 		"and Pull requests. Exits 1 on a violation that fails, 2 on an error.\n\nFlags:\n"
 	if _, err := io.WriteString(flags.Output(), text); err != nil {

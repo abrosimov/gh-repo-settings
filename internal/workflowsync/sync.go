@@ -81,7 +81,8 @@ func NewSyncer(api *github.Client, owner string) *Syncer {
 	return &Syncer{api: api, owner: owner}
 }
 
-// Sync brings one repository past the off stage, whose entry carries its rendering, in line with it.
+// Sync brings one repository past the off stage, whose entry carries its rendering, in line with it; a
+// repository already in line keeps no open pull request from the sync branch.
 func (s *Syncer) Sync(ctx context.Context, entry *cipolicy.Entry) Report {
 	report := Report{Repository: s.owner + "/" + entry.Name}
 	t, skipped, err := s.resolve(ctx, entry)
@@ -100,7 +101,12 @@ func (s *Syncer) Sync(ctx context.Context, entry *cipolicy.Entry) Report {
 		return report
 	}
 	if found && bytes.Equal(current, entry.Baseline.Content) {
-		report.Outcome = OutcomeInSync
+		closed, closeErr := s.closeStale(ctx, t)
+		if closeErr != nil {
+			report.Outcome, report.Err = OutcomeFailed, closeErr
+			return report
+		}
+		report.Outcome, report.Detail = OutcomeInSync, strings.Join(closed, "; ")
 		return report
 	}
 	actions, err := s.propose(ctx, t)
@@ -135,6 +141,26 @@ func (s *Syncer) resolve(ctx context.Context, entry *cipolicy.Entry) (*target, s
 		return nil, "", err
 	}
 	return &target{entry: entry, repo: &repo, head: head}, "", nil
+}
+
+// closeStale closes the open pull requests from the sync branch, which would otherwise merge a rendering
+// the default branch no longer needs, and then deletes the branch.
+func (s *Syncer) closeStale(ctx context.Context, t *target) ([]string, error) {
+	pulls, err := s.api.OpenPullsFrom(ctx, s.owner, t.entry.Name, SyncBranch, t.repo.DefaultBranch)
+	if err != nil || len(pulls) == 0 {
+		return nil, err
+	}
+	actions := make([]string, 0, len(pulls)+1)
+	for i := range pulls {
+		if err := s.api.ClosePull(ctx, s.owner, t.entry.Name, pulls[i].Number); err != nil {
+			return nil, err
+		}
+		actions = append(actions, "closed stale pull request #"+strconv.Itoa(pulls[i].Number)+" "+pulls[i].HTMLURL)
+	}
+	if err := s.api.DeleteBranch(ctx, s.owner, t.entry.Name, SyncBranch); err != nil {
+		return nil, err
+	}
+	return append(actions, "deleted "+SyncBranch), nil
 }
 
 func (s *Syncer) propose(ctx context.Context, t *target) ([]string, error) {

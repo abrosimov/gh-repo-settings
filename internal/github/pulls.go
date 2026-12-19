@@ -12,9 +12,10 @@ import (
 const (
 	MergeableStateBlocked = "blocked"
 
-	queryState = "state"
-	queryBase  = "base"
-	stateOpen  = "open"
+	queryState  = "state"
+	queryBase   = "base"
+	stateOpen   = "open"
+	stateClosed = "closed"
 
 	enableAutoMergeMutation = `mutation($input: EnablePullRequestAutoMergeInput!) {
   enablePullRequestAutoMerge(input: $input) { clientMutationId }
@@ -51,6 +52,10 @@ type NewPull struct {
 	Head  string `json:"head"`
 	Base  string `json:"base"`
 	Body  string `json:"body"`
+}
+
+type pullStateUpdate struct {
+	State string `json:"state"`
 }
 
 type enableAutoMergeInput struct {
@@ -104,6 +109,12 @@ func (c *Client) CreatePull(ctx context.Context, owner, repo string, pull *NewPu
 	return created, nil
 }
 
+func (c *Client) ClosePull(ctx context.Context, owner, repo string, number int) error {
+	_, err := Send[pullStateUpdate, PullRequest](ctx, c, http.MethodPatch, RepositoryPath(owner, repo)+"/pulls/"+strconv.Itoa(number),
+		"closing pull request #"+strconv.Itoa(number)+" of "+owner+"/"+repo, &pullStateUpdate{State: stateClosed})
+	return RequireWritePermission(err, PermissionPullRequests)
+}
+
 // EnableAutoMerge turns on auto-merge of the pull request with the merge method, a GraphQL
 // PullRequestMergeMethod such as MERGE.
 func (c *Client) EnableAutoMerge(ctx context.Context, owner, repo string, pull *PullRequest, mergeMethod string) error {
@@ -116,7 +127,7 @@ func (c *Client) EnableAutoMerge(ctx context.Context, owner, repo string, pull *
 
 // ClosedPulls yields the closed pull requests into base page by page, most recently updated first.
 func (c *Client) ClosedPulls(ctx context.Context, owner, repo, base string) iter.Seq2[[]PullRequest, error] {
-	query := url.Values{queryState: {"closed"}, queryBase: {base}, querySort: {"updated"}, "direction": {"desc"}, queryPerPage: {pageSize}}
+	query := url.Values{queryState: {stateClosed}, queryBase: {base}, querySort: {"updated"}, "direction": {"desc"}, queryPerPage: {pageSize}}
 	pages := Pages[[]PullRequest](ctx, c, RepositoryPath(owner, repo)+"/pulls?"+query.Encode(),
 		"the closed pull requests into "+base+" of "+owner+"/"+repo)
 	return func(yield func([]PullRequest, error) bool) {

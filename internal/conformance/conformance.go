@@ -1,7 +1,8 @@
 // Package conformance checks what OpenTofu cannot enforce: every repository of an owner is licensed under
 // Apache-2.0, carries no community health files of its own, so the defaults from the owner's .github
 // repository apply, and has a GitHub Actions workflow reporting every check its default branch requires,
-// without which no pull request could merge.
+// without which no pull request could merge; and where the fleet CI policy reaches a repository, that its
+// workflows meet the policy and its managed baseline workflow is the current rendering.
 package conformance
 
 import (
@@ -24,6 +25,7 @@ const (
 	RuleLicence          Rule = "licence"
 	RuleOverrides        Rule = "community health override"
 	RuleUnreportedChecks Rule = "unreported required check"
+	RuleWorkflowPolicy   Rule = "workflow policy"
 )
 
 var (
@@ -69,10 +71,12 @@ type Repository struct {
 	Empty          bool
 }
 
+// Reported marks a violation that is printed but does not fail the check.
 type Violation struct {
 	Repository string
 	Rule       Rule
 	Detail     string
+	Reported   bool
 }
 
 type Result struct {
@@ -86,6 +90,16 @@ func (r *Repository) Skipped() bool {
 
 func (v *Violation) String() string {
 	return v.Repository + ": " + string(v.Rule) + ": " + v.Detail
+}
+
+func (r *Result) Failing() int {
+	failing := 0
+	for i := range r.Violations {
+		if !r.Violations[i].Reported {
+			failing++
+		}
+	}
+	return failing
 }
 
 // Check applies every rule.

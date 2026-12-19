@@ -72,6 +72,18 @@ tasks:
       - go build -o bin/blocked-pipelines ./cmd/blocked-pipelines
       - bin/blocked-pipelines --owner {{.OWNER}} {{.CLI_ARGS}}
 
+  sync:
+    desc: "Open a pull request wherever .github/workflows/baseline.yml differs from its rendering (OWNER=abrosimov|abrosimov-tech CI_POLICY=<file>)"
+    requires:
+      vars: [CI_POLICY]
+    env:
+      GITHUB_TOKEN:
+        sh: printf '%s' "${GITHUB_TOKEN:-$(gh auth token)}"
+    cmds:
+      # Built rather than run with go run, which turns exit 2 into 1.
+      - go build -o bin/workflow-sync ./cmd/workflow-sync
+      - bin/workflow-sync --owner {{.OWNER}} --ci-policy {{.CI_POLICY}} {{.CLI_ARGS}}
+
   validate:
     desc: Validate every stack without touching the state
     cmds:

@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/abrosimov/gh-repo-settings/internal/cipolicy"
 	"github.com/abrosimov/gh-repo-settings/internal/conformance"
 	"github.com/abrosimov/gh-repo-settings/internal/github"
 )
@@ -56,6 +57,9 @@ func run(ctx context.Context, args []string, env *environment) int {
 	owner := flags.String("owner", defaultOwner, "GitHub user or organisation whose repositories are checked")
 	onlyGate := flags.Bool("only-gate", false,
 		"check only that a GitHub Actions job reports every required check, not the licence or community health files")
+	policyPath := flags.String("ci-policy", "",
+		"file holding the owner's fleet CI policy, the ci_policy output of its OpenTofu stack; "+
+			"checks the workflows of every repository the policy reaches")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitConforms
@@ -65,6 +69,13 @@ func run(ctx context.Context, args []string, env *environment) int {
 	if flags.NArg() != 0 {
 		usage(flags)
 		return exitError
+	}
+	var entries cipolicy.Entries
+	if *policyPath != "" {
+		var err error
+		if entries, err = loadPolicy(*policyPath, *owner); err != nil {
+			return fail(env.stderr, err)
+		}
 	}
 
 	token := env.getenv("GITHUB_TOKEN")
@@ -82,28 +93,78 @@ func run(ctx context.Context, args []string, env *environment) int {
 		check = conformance.CheckGate
 	}
 	result := check(repositories)
-	for i := range result.Violations {
-		if _, err := fmt.Fprintln(env.stdout, result.Violations[i].String()); err != nil {
-			return fail(env.stderr, fmt.Errorf("writing violations: %w", err))
-		}
+	if *policyPath == "" {
+		return finish(env, *owner, &result)
+	}
+	belowStrict, err := checkWorkflows(ctx, client, repositories, entries, &result)
+	if err != nil {
+		return fail(env.stderr, err)
+	}
+	return finishWithPolicy(env, *owner, &result, belowStrict)
+}
+
+// loadPolicy renders the baseline workflow of every repository past the off stage, so a placeholder
+// image or a bad runner label stops the run before GitHub is read.
+func loadPolicy(path, owner string) (cipolicy.Entries, error) {
+	policy, err := cipolicy.Read(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := policy.CheckOwner(owner); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return policy.Entries()
+}
+
+func finish(env *environment, owner string, result *conformance.Result) int {
+	if err := printViolations(env.stdout, result); err != nil {
+		return fail(env.stderr, err)
 	}
 	code := exitConforms
 	if len(result.Violations) > 0 {
 		code = exitViolations
 	}
 	return report(env.stderr, code, fmt.Sprintf("%s: %d repositories checked, %d violation(s)\n",
-		*owner, result.Checked, len(result.Violations)))
+		owner, result.Checked, len(result.Violations)))
+}
+
+func finishWithPolicy(env *environment, owner string, result *conformance.Result, belowStrict []stageRow) int {
+	if err := printViolations(env.stdout, result); err != nil {
+		return fail(env.stderr, err)
+	}
+	if err := printBelowStrict(env, owner, belowStrict); err != nil {
+		return fail(env.stderr, err)
+	}
+	failing := result.Failing()
+	code := exitConforms
+	if failing > 0 {
+		code = exitViolations
+	}
+	return report(env.stderr, code, fmt.Sprintf("%s: %d repositories checked, %d violation(s), %d failing, %d below strict\n",
+		owner, result.Checked, len(result.Violations), failing, len(belowStrict)))
+}
+
+func printViolations(w io.Writer, result *conformance.Result) error {
+	for i := range result.Violations {
+		if _, err := fmt.Fprintln(w, result.Violations[i].String()); err != nil {
+			return fmt.Errorf("writing violations: %w", err)
+		}
+	}
+	return nil
 }
 
 func usage(flags *flag.FlagSet) {
-	text := "Usage: " + programName + " [--owner LOGIN] [--only-gate]\n\n" +
+	text := "Usage: " + programName + " [--owner LOGIN] [--only-gate] [--ci-policy FILE]\n\n" +
 		"Fails when a non-fork, non-archived repository of the owner is not licensed under " + conformance.RequiredLicence + "\n" +
 		"or carries community health files of its own instead of the defaults from its " + conformance.DefaultsRepository +
 		" repository,\n" +
 		"or when no GitHub Actions job reports a check its default branch requires, on the head of that branch\n" +
 		"or of its last merged pull request. With --only-gate, only the last of these.\n" +
+		"With --ci-policy, also checks the workflows of every repository past the off stage against the fleet\n" +
+		"CI policy and " + conformance.BaselinePath + " against its rendering; a violation fails where the\n" +
+		"repository's stage fails its group and is reported otherwise. Lists the repositories below strict.\n" +
 		"Reads GitHub with the token in GITHUB_TOKEN, which needs read access to Metadata, Contents, Actions\n" +
-		"and Pull requests. Exits 1 on a violation, 2 on an error.\n\nFlags:\n"
+		"and Pull requests. Exits 1 on a violation that fails, 2 on an error.\n\nFlags:\n"
 	if _, err := io.WriteString(flags.Output(), text); err != nil {
 		return
 	}

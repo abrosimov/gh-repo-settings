@@ -292,9 +292,10 @@ For every toolchain:
 | `continue-on-error` | no `continue-on-error` on any job or step |
 | `write-permissions` | no `write-all`, no write scope at workflow level, and a job-level write scope only where `internal/fleetpolicy/policies/allowlist.json` names the repository, workflow, job and scope |
 | `forbidden-trigger` | no `pull_request_target` and no `workflow_run` |
-| `required-triggers` | the workflow with the job `required` runs on every pull request and on push to the default branch, with no `paths` or `paths-ignore` filter |
+| `required-triggers` | the workflow with the job `required` runs on push to the default branch and on pull requests into it when they are opened, synchronised and reopened, with no `paths` or `paths-ignore` filter and no branch filter that leaves the default branch out |
+| `required-gate` | the job `required` cannot be skipped: an `if:` it has is `always()`, and with `needs:` it has one |
 | `yaml-anchors` | no YAML anchor or alias in any workflow |
-| `zizmor-suppression` | no zizmor configuration and no `zizmor: ignore` comment in the repository: findings are fixed, not silenced |
+| `zizmor-suppression` | no zizmor configuration, and no `zizmor: ignore` comment in any YAML file under `.github`, composite actions included: findings are fixed, not silenced |
 | `actionlint` | actionlint finds nothing |
 | `baseline` | `baseline.yml` equals its rendering; checked by the plan only |
 | `workflow-syntax` | every workflow parses; checked by the plan only, while in a pull request a workflow that does not parse fails the `policy` job |
@@ -303,13 +304,21 @@ Profile `taskfile`, the only one so far:
 
 | Rule | Holds when |
 |---|---|
-| `task-run` | every `run:` is one line, `task [--dir <dir>] <target> [NAME=value …]`, with no `${{ }}`: values reach the task through `env:` |
+| `task-run` | every `run:`, in workflows and in composite actions under `.github`, is one line, `task [--dir <dir>] <target> [NAME=value …]`, with no `${{ }}`: values reach the task through `env:`. A composite step's `shell` is a plain one (bash, sh, pwsh, powershell, cmd), and no step uses a local action outside `.github`, whose steps the rules do not read |
+| `shell-env` | no `env:` block sets `BASH_ENV` or `ENV`, which the shell would source before the task, and none is a single `${{ }}` expression |
 | `taskfile` | a Taskfile is at the repository root |
 | `setup-task` | every job with a `run:` step installs Task with `abrosimov/.github/.github/actions/setup-task` pinned to a commit before its first one |
 
 The plan checks the rules on the head of each repository's default branch, with the stages this
 change declares; the baseline workflow checks them on every pull request. The plan reads each
 repository's workflows with the token it already has (Contents read).
+
+A pull request here may change a repository's rendering of `baseline.yml` (its stage or runner, the
+template, the image digest), which reaches the repository only through the sync after the apply. So
+the plan of a pull request reports `baseline` drift and does not fail on it
+(`repo-conformance --report-baseline-drift`); the daily plan fails on drift the sync did not
+remove. When a repository's copy already equals its rendering, `workflow-sync` closes any sync pull
+request still open for it and deletes its branch.
 
 ## State encryption
 

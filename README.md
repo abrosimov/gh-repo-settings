@@ -296,7 +296,8 @@ For every toolchain:
 | `yaml-anchors` | no YAML anchor or alias in any workflow |
 | `zizmor-suppression` | no zizmor configuration and no `zizmor: ignore` comment in the repository: findings are fixed, not silenced |
 | `actionlint` | actionlint finds nothing |
-| `baseline-drift` | `baseline.yml` equals its rendering; checked by the plan only |
+| `baseline` | `baseline.yml` equals its rendering; checked by the plan only |
+| `workflow-syntax` | every workflow parses; checked by the plan only, while in a pull request a workflow that does not parse fails the `policy` job |
 
 Profile `taskfile`, the only one so far:
 

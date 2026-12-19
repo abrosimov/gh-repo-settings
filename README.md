@@ -11,8 +11,8 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 |---|---|
 | Merging | merge commit only, squash and rebase off; auto-merge on; head branch deleted after merge |
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
-| CI gate | on every repository whose entry declares `ci_gated = true` — only once its CI on pull requests reports `required` after jobs that do real work, with every action pinned — the check `required` from GitHub Actions must pass (`required_checks` names others for a repository whose CI does not expose it yet); not required to be up to date with the base |
-| Actions | on everywhere by default, switchable per owner or per repository (see below); all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
+| CI gate | on every repository, without exception: the check `required` from GitHub Actions must pass (`required_checks` adds others a repository reports from a workflow of their own); not required to be up to date with the base. The plan stops while a repository's default branch carries no run of these checks (see [Gating every repository on CI](#gating-every-repository-on-ci)) |
+| Actions | on everywhere, with no switch, since every repository is gated on its CI; all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Security | Dependabot alerts on (Renovate reads them), Dependabot security pull requests off (Renovate raises them); secret scanning and push protection on public repositories |
 | Renovate | on for every public repository and off for every other: the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which the baseline adds to a public repository and removes from any other. There is no switch, and an entry declaring `renovate_enabled` stops the plan |
 
@@ -32,7 +32,8 @@ GitHub gains or loses Renovate on the next apply. Every other topic stays with G
   and its Actions policy.
 - `repo-template` (a repository of `abrosimov`) — the template new repositories are generated from.
 - `cmd/tofu-sshagent-key` — the key provider OpenTofu runs to encrypt and decrypt state.
-- `cmd/repo-conformance` — the check of each repository's licence and community health files.
+- `cmd/repo-conformance` — the check of each repository's licence, community health files and gate.
+- `cmd/blocked-pipelines` — the report of pipelines that are blocked rather than red.
 - `encryption/recipients.json` — the state key wrapped once per enrolled SSH key. Public by design.
 - `stacks/abrosimov/delivery.tf` — this repository's CI/CD environments and the state branch rule.
 - branch `tofu-state` — the encrypted state files.
@@ -46,7 +47,6 @@ aside. Add an entry with a visibility and merge:
 "new-service" = {
   visibility  = "private"
   description = "What it is for"
-  ci_gated    = true # optional, once its CI does real work
 }
 ```
 
@@ -56,11 +56,10 @@ In `abrosimov` it is generated from `repo-template`: a pinned Renovate preset, C
 template yet. Later changes to the template never reach repositories already generated from it.
 
 Visibility, description, topics and `is_template` are presentation, set at creation only; later
-edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). The policy
-switches `actions_enabled` and `ci_gated` live in the entry and apply on every plan: they are
-changed here, never on GitHub. Renovate has no switch: it follows the visibility, so
-`managed-by-renovate` is the one topic not to edit on GitHub, and declaring it in `topics` has no
-effect.
+edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). GitHub Actions
+and the CI gate have no switch: every repository has both. Renovate has no switch either: it
+follows the visibility, so `managed-by-renovate` is the one topic not to edit on GitHub, and
+declaring it in `topics` has no effect.
 
 The list and GitHub must agree. A repository created by hand on GitHub stops every plan until it has
 an entry — the plan names it — and the daily scheduled plan on `master` fails until then, which
@@ -87,12 +86,39 @@ rules for every repository of `abrosimov` that is neither a fork, archived nor e
 
 There are no exceptions per repository. The check prints one line per repository and broken rule
 and exits 1 when any exists, or 2 when it cannot read GitHub. The `plan` job runs it for
-`abrosimov`, so pull requests and the daily run fail on drift; locally, run `task conformance`.
+`abrosimov`, and for `abrosimov-tech` with `--only-gate`, which checks the gate rule below alone,
+so pull requests and the daily run fail on drift; locally, run `task conformance`.
+
+The same run checks the gate: every check the default branch requires — `required` and any other
+context of its ruleset — must have a GitHub Actions job on the head of the default branch, or
+failing that on the head of its last merged pull request, whatever that job's result. The check
+reads workflow jobs rather than check runs, because a fine-grained token cannot read the check runs
+of a private repository; a job reports a check run of its own name.
 
 The check reads the REST API with the token in `GITHUB_TOKEN`, retrying a request that fails with
 502, 503, 504 or a network error. For a user the token must be that user's own, since GitHub lists
 a user's private repositories only to the user; a fine-grained token needs read access to
-Metadata and Contents.
+Metadata, Contents, Actions and Pull requests. A request refused for a missing permission exits 2
+and names the permission.
+
+## Blocked pipelines
+
+The `blocked-pipelines` workflow runs every three hours, and on demand, for both owners. It lists
+pipelines that are blocked rather than red, each with the repository, the place (pull request or
+branch, check or workflow, link), who (the pull request's author or the run's triggering actor)
+and since when:
+
+| Kind | Means |
+|---|---|
+| missing required check | an open pull request whose head has no job for a check its base branch requires |
+| stuck check | a required job of an open pull request queued or in progress for longer than the grace period |
+| stuck run | a workflow run queued, waiting, pending, requested or awaiting approval for longer than the grace period |
+| workflow never started | a run that ended in `startup_failure` within the last day, such as one using an action by tag |
+| blocked by a rule | an open pull request with every required check passing that GitHub still reports as blocked, such as one with unsigned commits |
+
+Drafts and red checks are left out: a failing check is its pull request's own business. The grace
+period is one hour. The table lands in the run's summary; a run that finds anything fails, which
+GitHub reports by mail. Locally, run `task blocked [OWNER=abrosimov-tech]`.
 
 ## How changes ship
 
@@ -109,8 +135,8 @@ Secrets live in two environments of this repository and are set with `gh secret 
 | Secret | `plan` | `apply` |
 |---|---|---|
 | `CI_SSH_KEY` | the CI ed25519 private key, enrolled as a state-key recipient | same |
-| `GH_TOKEN_ABROSIMOV` | fine-grained token for `abrosimov`, read-only | same owner, read and write |
-| `GH_TOKEN_ABROSIMOV_TECH` | fine-grained token for `abrosimov-tech`, read-only | same owner, read and write |
+| `GH_TOKEN_ABROSIMOV` | fine-grained token for `abrosimov`, read-only, including Actions and Pull requests | same owner, read and write |
+| `GH_TOKEN_ABROSIMOV_TECH` | fine-grained token for `abrosimov-tech`, read-only, including Actions and Pull requests | same owner, read and write |
 
 `apply` is reachable from `master` only; `plan` runs for pull requests from this repository, never
 from forks. The environments themselves are managed in `stacks/abrosimov/delivery.tf`; their secret
@@ -141,7 +167,8 @@ policy, which need the `admin:org` scope: `gh auth refresh -h github.com -s admi
 | `task state:pull`, `task state:push` | brings the state up to date; commits and pushes it after a state edit |
 | `task check` | the checks CI runs: `tofu fmt -check`, `go vet`, `go test`, golangci-lint, `tofu validate` |
 | `task fmt` | formats OpenTofu and Go sources |
-| `task conformance` | checks every repository of `abrosimov` against the [licence and community health rules](#licence-and-community-health-files) |
+| `task conformance` | checks every repository of `abrosimov` against the [licence and community health rules](#licence-and-community-health-files) and the gate |
+| `task blocked [OWNER=abrosimov-tech]` | lists the [blocked pipelines](#blocked-pipelines) of one owner |
 | `task key:list`, `key:enroll`, `key:revoke FINGERPRINT=…`, `key:init` | state-key recipients, see [State encryption](#state-encryption) |
 
 The state has no lock shared with CI, so `task apply` refuses to start unless:
@@ -154,7 +181,9 @@ The state has no lock shared with CI, so `task apply` refuses to start unless:
 It pushes the state even when the apply fails part-way, because whatever it changed is recorded
 there.
 
-## Gating a repository on CI
+## Gating every repository on CI
+
+Every repository is gated, so every repository's CI must report the gate.
 
 1. Add a gate job to the repository's own CI workflow, named exactly `required`:
 
@@ -186,28 +215,18 @@ there.
    The workflow must run on every pull request: a `paths:` filter leaves pull requests outside
    those paths without the check, and they never merge.
 
-2. Once it is on the default branch, and the jobs in front of the gate do real work rather than
-   only lint the workflows, declare `ci_gated = true` in the repository's entry (with
-   `required_checks` when its CI reports other checks too). Every action the workflow uses must
-   be pinned to a full commit SHA first: with pinning enforced, a workflow that references an
-   action by tag never starts.
+   The workflow must also run on push to the default branch: that run is what the plan checks for.
+   Every action it uses must be pinned to a full commit SHA: with pinning enforced, a workflow that
+   references an action by tag never starts.
 
-Gating a repository whose CI does not report the checks blocks every merge, because they never
-report; gating one with nothing in front of the gate checks nothing. Repositories are therefore
-ungated by default.
+2. Declare `required_checks` in the repository's entry only when its CI reports other checks too;
+   `required` is always one of them.
 
-## Switching GitHub Actions on or off
-
-- **Every repository of an owner:** set `actions_enabled` in `stacks/<owner>/repositories.tf` and
-  apply.
-- **One repository:** set `actions_enabled = true` or `false` in its entry and apply. The entry
-  wins over the stack-wide switch.
-
-A `ci_gated` repository cannot have Actions off: the plan stops, because the required check would
-never report and every merge would block.
-
-`gh-repo-settings` keeps Actions on whatever the switch and its entry say: its own CI applies this
-configuration, so with Actions off there only a local apply could turn them back on.
+A check no workflow reports would block every merge. So `cmd/repo-conformance` stops the plan while
+the head of a repository's default branch, or failing that the head of its last merged pull
+request, carries no run of every check the repository requires, and names the repository and the
+missing check. A new repository from `repo-template` reports `required` from its first commit, and
+its CI can be started by hand on `master` to give the head a run again.
 
 ## State encryption
 

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,19 +125,51 @@ func respondJSON(value any) handler {
 }
 
 type repoJSON struct {
-	name     string
-	licence  string
-	root     []string
+	name    string
+	licence string
+	root    []string
+	// jobs names the GitHub Actions jobs on the head of the default branch; nil means the one required job.
+	jobs     []string
 	fork     bool
 	archived bool
 }
+
+const headSHA = "sha-head"
 
 func usersPath(owner string) string { return "/users/" + owner }
 
 func orgReposPath(owner string) string { return "/orgs/" + owner + "/repos" }
 
-func rootTreePath(owner, repo string) string {
-	return "/repos/" + owner + "/" + repo + "/git/trees/main"
+func repoPath(owner, repo string) string { return "/repos/" + owner + "/" + repo }
+
+func rootTreePath(owner, repo string) string { return repoPath(owner, repo) + "/git/trees/main" }
+
+func rulesPath(owner, repo string) string { return repoPath(owner, repo) + "/rules/branches/main" }
+
+func refPath(owner, repo string) string { return repoPath(owner, repo) + "/git/ref/heads/main" }
+
+func runsPath(owner, repo string) string { return repoPath(owner, repo) + "/actions/runs" }
+
+func jobsPath(owner, repo string) string { return runsPath(owner, repo) + "/1/jobs" }
+
+func pullsPath(owner, repo string) string { return repoPath(owner, repo) + "/pulls" }
+
+func jobsBody(names []string) map[string]any {
+	jobs := make([]map[string]any, 0, len(names))
+	for i, name := range names {
+		jobs = append(jobs, map[string]any{"id": i + 1, "name": name, "status": "completed", "conclusion": "success"})
+	}
+	return map[string]any{"jobs": jobs}
+}
+
+func gateRoutes(owner, repo string, jobs []string) map[string]handler {
+	return map[string]handler{
+		rulesPath(owner, repo): respondJSON([]map[string]any{}),
+		refPath(owner, repo):   respondJSON(map[string]any{"object": map[string]any{"sha": headSHA}}),
+		runsPath(owner, repo):  respondJSON(map[string]any{"workflow_runs": []map[string]any{{"id": 1, "head_sha": headSHA}}}),
+		jobsPath(owner, repo):  respondJSON(jobsBody(jobs)),
+		pullsPath(owner, repo): respondJSON([]map[string]any{}),
+	}
 }
 
 func organisationRoutes(owner string, repos ...repoJSON) map[string]handler {
@@ -160,6 +193,14 @@ func organisationRoutes(owner string, repos ...repoJSON) map[string]handler {
 			entries = append(entries, map[string]string{"path": name, "type": "blob", "sha": "sha-" + name})
 		}
 		routes[rootTreePath(owner, repo.name)] = respondJSON(map[string]any{"tree": entries})
+		if repo.fork || repo.archived {
+			continue
+		}
+		jobs := repo.jobs
+		if jobs == nil {
+			jobs = []string{"required"}
+		}
+		maps.Copy(routes, gateRoutes(owner, repo.name, jobs))
 	}
 	routes[orgReposPath(owner)] = respondJSON(listed)
 	return routes
@@ -237,8 +278,8 @@ func TestRunSendsTokenAndOwnerToGitHub(t *testing.T) {
 				t.Fatalf("exit code = %d, want 0; stderr: %s", code, h.stderr)
 			}
 			requests := h.github.Requests()
-			if len(requests) != 3 {
-				t.Fatalf("got %d requests, want 3 (owner, listing, tree)", len(requests))
+			if len(requests) != 7 {
+				t.Fatalf("got %d requests, want 7 (owner, listing, tree, rules, git ref, runs, jobs)", len(requests))
 			}
 			if requests[0].path != usersPath(tc.wantOwner) {
 				t.Errorf("first request path = %q, want %q", requests[0].path, usersPath(tc.wantOwner))
@@ -476,6 +517,206 @@ func TestRunHelpExitsZeroWithUsageOnStderr(t *testing.T) {
 				t.Errorf("got %d requests, want 0", got)
 			}
 		})
+	}
+}
+
+func TestRunPrintsAnUnreportedRequiredCheckAsAViolationAndExitsOne(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "gated", licence: "Apache-2.0", jobs: []string{"lint"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run()
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; stderr: %s", code, h.stderr)
+	}
+	want := "abrosimov/gated: unreported required check: required reported by no GitHub Actions job on the head of main" +
+		" or of its last merged pull request\n"
+	if got := h.stdout.String(); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 1 repositories checked, 1 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	if got := h.github.Count(pullsPath(testOwner, "gated")); got != 1 {
+		t.Errorf("closed pull requests read %d times, want 1", got)
+	}
+}
+
+func TestRunAcceptsARequiredCheckOnlyTheLastMergedPullRequestReports(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "gated", licence: "Apache-2.0"})
+	routes[rulesPath(testOwner, "gated")] = respondJSON([]map[string]any{{
+		"type":       "required_status_checks",
+		"parameters": map[string]any{"required_status_checks": []map[string]string{{"context": "lint"}}},
+	}})
+	routes[runsPath(testOwner, "gated")] = func(w http.ResponseWriter, r *http.Request) {
+		id := 1
+		if r.URL.Query().Get("head_sha") == "sha-pull" {
+			id = 2
+		}
+		respondJSON(map[string]any{"workflow_runs": []map[string]any{{"id": id}}})(w, r)
+	}
+	routes[runsPath(testOwner, "gated")+"/2/jobs"] = respondJSON(jobsBody([]string{"lint"}))
+	routes[pullsPath(testOwner, "gated")] = respondJSON([]map[string]any{{
+		"number": 7, "updated_at": "2026-01-02T00:00:00Z", "merged_at": "2026-01-02T00:00:00Z",
+		"head": map[string]any{"sha": "sha-pull"},
+	}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run()
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0; stdout: %s stderr: %s", code, h.stdout, h.stderr)
+	}
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", h.stdout)
+	}
+}
+
+func TestRunExitsTwoNamingThePermissionAMissingOneRefusesAt(t *testing.T) {
+	gates := []struct {
+		path       func(owner, repo string) string
+		name       string
+		permission string
+	}{
+		{rulesPath, "rules", "Metadata"},
+		{refPath, "git ref", "Contents"},
+		{runsPath, "runs", "Actions"},
+		{jobsPath, "jobs", "Actions"},
+		{pullsPath, "closed pull requests", "Pull requests"},
+	}
+	for _, gate := range gates {
+		for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+			t.Run(gate.name+" "+strconv.Itoa(status), func(t *testing.T) {
+				routes := organisationRoutes(testOwner, repoJSON{name: "gated", licence: "Apache-2.0", jobs: []string{"lint"}})
+				routes[gate.path(testOwner, "gated")] = respondWith(status, `{"message":"Resource not accessible by personal access token"}`)
+				h := newHarness(t, testToken, routes)
+
+				code := h.run()
+
+				if code != 2 {
+					t.Errorf("exit code = %d, want 2", code)
+				}
+				if h.stdout.Len() != 0 {
+					t.Errorf("stdout = %q, want empty", h.stdout)
+				}
+				stderr := h.stderr.String()
+				if !strings.HasPrefix(stderr, "repo-conformance: ") || !strings.Contains(stderr, "("+gate.permission+": read)") {
+					t.Errorf("stderr = %q, want a repo-conformance message naming (%s: read)", stderr, gate.permission)
+				}
+				if strings.Contains(stderr, testToken) {
+					t.Errorf("stderr = %q leaks the token", stderr)
+				}
+			})
+		}
+	}
+}
+
+func TestRunDoesNotBlameAPermissionForASpentRateLimit(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "gated", licence: "Apache-2.0"})
+	routes[rulesPath(testOwner, "gated")] = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		respondWith(http.StatusForbidden, `{"message":"API rate limit exceeded"}`)(w, r)
+	}
+	h := newHarness(t, testToken, routes)
+
+	code := h.run()
+
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2", code)
+	}
+	if stderr := h.stderr.String(); strings.Contains(stderr, ": read)") || !strings.Contains(stderr, "403") {
+		t.Errorf("stderr = %q, want the 403 without permission wording", stderr)
+	}
+}
+
+func TestRunMakesNoChecksRequestsForSkippedRepositories(t *testing.T) {
+	routes := organisationRoutes(testOwner,
+		repoJSON{name: "forked", licence: "MIT", fork: true},
+		repoJSON{name: "old", licence: "MIT", archived: true},
+	)
+	h := newHarness(t, testToken, routes)
+
+	code := h.run()
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0; stderr: %s", code, h.stderr)
+	}
+	for _, name := range []string{"forked", "old"} {
+		for _, path := range []string{rulesPath(testOwner, name), refPath(testOwner, name), runsPath(testOwner, name)} {
+			if got := h.github.Count(path); got != 0 {
+				t.Errorf("%s requested %d times, want 0", path, got)
+			}
+		}
+	}
+}
+
+func TestRunOnlyGateLeavesLicenceAndCommunityHealthFilesAloneWhenTheGateIsReported(t *testing.T) {
+	routes := organisationRoutes("someorg", repoJSON{name: "mit", licence: "MIT", root: []string{"CONTRIBUTING.md"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run("--owner", "someorg", "--only-gate")
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0; stdout: %s stderr: %s", code, h.stdout, h.stderr)
+	}
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", h.stdout)
+	}
+	if got, want := h.stderr.String(), "someorg: 1 repositories checked, 0 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+	if got := h.github.Count(orgReposPath("someorg")); got != 1 {
+		t.Errorf("the organisation's repositories listed %d times, want 1", got)
+	}
+}
+
+func TestRunOnlyGateReportsAMissingGateAsTheOnlyViolation(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "mit", licence: "MIT", root: []string{"CONTRIBUTING.md"}, jobs: []string{"lint"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run("--only-gate")
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; stderr: %s", code, h.stderr)
+	}
+	want := "abrosimov/mit: unreported required check: required reported by no GitHub Actions job on the head of main" +
+		" or of its last merged pull request\n"
+	if got := h.stdout.String(); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 1 repositories checked, 1 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+func TestRunWithoutOnlyGateAppliesEveryRule(t *testing.T) {
+	routes := organisationRoutes(testOwner, repoJSON{name: "mit", licence: "MIT", root: []string{"CONTRIBUTING.md"}, jobs: []string{"lint"}})
+	h := newHarness(t, testToken, routes)
+
+	code := h.run()
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; stderr: %s", code, h.stderr)
+	}
+	want := "abrosimov/mit: licence: MIT detected, Apache-2.0 required\n" +
+		"abrosimov/mit: unreported required check: required reported by no GitHub Actions job on the head of main" +
+		" or of its last merged pull request\n" +
+		"abrosimov/mit: community health override: CONTRIBUTING.md\n"
+	if got := h.stdout.String(); got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got, want := h.stderr.String(), "abrosimov: 1 repositories checked, 3 violation(s)\n"; got != want {
+		t.Errorf("stderr = %q, want %q", got, want)
+	}
+}
+
+func TestRunHelpListsTheOnlyGateFlag(t *testing.T) {
+	h := newHarness(t, "", nil)
+
+	code := h.run("--help")
+
+	if code != 0 || !strings.Contains(h.stderr.String(), "-only-gate") {
+		t.Errorf("exit code = %d, stderr = %q; want 0 and usage listing -only-gate", code, h.stderr)
 	}
 }
 

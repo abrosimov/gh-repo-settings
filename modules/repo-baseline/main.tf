@@ -1,6 +1,5 @@
 locals {
-  is_public  = var.visibility == "public"
-  is_ci_gate = var.ci_gated
+  is_public = var.visibility == "public"
 
   # The self-hosted Renovate runner, configured in another repository,
   # autodiscovers by this topic: renaming it here without renaming it there

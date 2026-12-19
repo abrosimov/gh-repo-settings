@@ -15,24 +15,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"testing/iotest"
-	"testing/synctest"
 	"time"
 
 	"github.com/abrosimov/gh-repo-settings/internal/conformance"
+	"github.com/abrosimov/gh-repo-settings/internal/github"
 )
 
 const (
 	testToken = "test-token-value"
 
-	maxResponseBytes = 32 << 20
-	maxExcerptBytes  = 512
-
 	defaultBranch = "main"
 	dotGitHubSHA  = "sha-dotgithub"
 	docsSHA       = "sha-docs"
+
+	headSHA = "sha-head"
+	pullSHA = "sha-pull"
 
 	usersPath            = "/users/" + testOwner
 	tokenAccountPath     = "/user"
@@ -40,14 +38,6 @@ const (
 	orgReposPath         = "/orgs/" + testOwner + "/repos"
 	projectRootPath      = "/repos/" + testOwner + "/project/git/trees/" + defaultBranch
 	projectDotGitHubPath = "/repos/" + testOwner + "/project/git/trees/" + dotGitHubSHA
-
-	unreachableBaseURL = "https://api.example.test"
-)
-
-var (
-	errTransport = errors.New("transport broke")
-	errBodyRead  = errors.New("body read broke")
-	errBodyClose = errors.New("body close broke")
 )
 
 type recordedRequest struct {
@@ -154,15 +144,21 @@ func respond(status int, body string) handler {
 	}
 }
 
-func respondJSON(value any) handler {
+func respondWithHeaders(status int, headers map[string]string, body string) handler {
 	return func(_ int, w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, value)
+		for name, value := range headers {
+			w.Header().Set(name, value)
+		}
+		w.WriteHeader(status)
+		if _, err := io.WriteString(w, body); err != nil {
+			return
+		}
 	}
 }
 
-func sequence(handlers ...handler) handler {
-	return func(attempt int, w http.ResponseWriter, r *http.Request) {
-		handlers[min(attempt, len(handlers))-1](attempt, w, r)
+func respondJSON(value any) handler {
+	return func(_ int, w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, value)
 	}
 }
 
@@ -174,20 +170,6 @@ func failThenServe(failures, status int, next handler) handler {
 		}
 		next(attempt-failures, w, r)
 	}
-}
-
-func dropConnection(_ int, w http.ResponseWriter, _ *http.Request) {
-	conn, _, err := http.NewResponseController(w).Hijack()
-	if err != nil {
-		return
-	}
-	if err := conn.Close(); err != nil {
-		return
-	}
-}
-
-func blockUntilAbandoned(_ int, _ http.ResponseWriter, r *http.Request) {
-	<-r.Context().Done()
 }
 
 type treeEntryJSON struct {
@@ -240,6 +222,117 @@ func rootTreeOf(repo string) string {
 	return treeAt(repo, defaultBranch)
 }
 
+func repoPath(repo string) string {
+	return "/repos/" + testOwner + "/" + repo
+}
+
+func rulesPathOf(repo string) string { return repoPath(repo) + "/rules/branches/" + defaultBranch }
+
+func refPathOf(repo string) string { return repoPath(repo) + "/git/ref/heads/" + defaultBranch }
+
+func runsPathOf(repo string) string { return repoPath(repo) + "/actions/runs" }
+
+func pullsPathOf(repo string) string { return repoPath(repo) + "/pulls" }
+
+func jobsPathOf(repo string, runID int) string {
+	return runsPathOf(repo) + "/" + strconv.Itoa(runID) + "/jobs"
+}
+
+type commitJobs struct {
+	sha   string
+	names []string
+}
+
+func jobsOf(sha string, names ...string) commitJobs {
+	return commitJobs{sha: sha, names: names}
+}
+
+// gate is what GitHub answers about a repository's default branch gate. A commit of commits has the workflow
+// run whose ID is its position plus one; a nil pulls handler leaves the closed pull requests unrouted, so
+// a request for them fails the test.
+type gate struct {
+	pulls   handler
+	head    string
+	rules   []map[string]any
+	commits []commitJobs
+}
+
+func passingGate() gate {
+	return gate{head: headSHA, rules: []map[string]any{}, commits: []commitJobs{jobsOf(headSHA, "required")}}
+}
+
+func statusRule(contexts ...string) map[string]any {
+	checks := make([]map[string]string, 0, len(contexts))
+	for _, name := range contexts {
+		checks = append(checks, map[string]string{"context": name})
+	}
+	return map[string]any{"type": "required_status_checks", "parameters": map[string]any{"required_status_checks": checks}}
+}
+
+func jobsPage(runID int, names []string) map[string]any {
+	jobs := make([]map[string]any, 0, len(names))
+	for i, name := range names {
+		jobs = append(jobs, map[string]any{"id": runID*100 + i, "name": name, "status": "completed", "conclusion": "success"})
+	}
+	return map[string]any{"jobs": jobs}
+}
+
+func runsHandler(commits []commitJobs) handler {
+	return func(_ int, w http.ResponseWriter, r *http.Request) {
+		runs := []map[string]any{}
+		wanted := r.URL.Query().Get("head_sha")
+		for i, commit := range commits {
+			if commit.sha == wanted {
+				runs = append(runs, map[string]any{"id": i + 1, "name": "ci", "head_sha": commit.sha})
+			}
+		}
+		writeJSON(w, map[string]any{"workflow_runs": runs})
+	}
+}
+
+func withGate(routes map[string]handler, repo string, g gate) {
+	routes[rulesPathOf(repo)] = respondJSON(g.rules)
+	routes[refPathOf(repo)] = respondJSON(map[string]any{"object": map[string]any{"sha": g.head}})
+	routes[runsPathOf(repo)] = runsHandler(g.commits)
+	for i, commit := range g.commits {
+		routes[jobsPathOf(repo, i+1)] = respondJSON(jobsPage(i+1, commit.names))
+	}
+	if g.pulls != nil {
+		routes[pullsPathOf(repo)] = g.pulls
+	}
+}
+
+func closedPull(number int, sha, updatedAt, mergedAt string) map[string]any {
+	pull := map[string]any{
+		"number":     number,
+		"updated_at": updatedAt,
+		"merged_at":  nil,
+		"head":       map[string]any{"ref": "feature-" + strconv.Itoa(number), "sha": sha},
+	}
+	if mergedAt != "" {
+		pull["merged_at"] = mergedAt
+	}
+	return pull
+}
+
+func pagedPulls(pages ...[]map[string]any) handler {
+	return func(_ int, w http.ResponseWriter, r *http.Request) {
+		index := 0
+		if page := r.URL.Query().Get("page"); page != "" {
+			number, err := strconv.Atoi(page)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			index = number - 1
+		}
+		if index+1 < len(pages) {
+			w.Header().Set("Link", "<"+serverURL(r)+r.URL.Path+"?page="+strconv.Itoa(index+2)+`>; rel="next"`)
+		}
+		writeJSON(w, pages[index])
+	}
+}
+
 func organisationRoutes(repos ...map[string]any) map[string]handler {
 	if repos == nil {
 		repos = []map[string]any{}
@@ -264,18 +357,28 @@ func userRoutes(tokenLogin string, repos ...map[string]any) map[string]handler {
 func withRootTrees(routes map[string]handler, names ...string) {
 	for _, name := range names {
 		routes[rootTreeOf(name)] = respondJSON(treeJSON(blobEntry("README.md")))
+		withGate(routes, name, passingGate())
 	}
 }
 
 func withProjectTrees(routes map[string]handler) {
 	routes[projectRootPath] = respondJSON(treeJSON(blobEntry("README.md"), treeEntry(".github", dotGitHubSHA)))
 	routes[projectDotGitHubPath] = respondJSON(treeJSON(blobEntry("FUNDING.yml")))
+	withGate(routes, "project", passingGate())
 }
 
 func projectRoutes() map[string]handler {
 	routes := userRoutes(testOwner, repoJSON("project", nil))
 	withProjectTrees(routes)
 	return routes
+}
+
+func headGatePaths(repo string) []string {
+	return []string{rulesPathOf(repo), refPathOf(repo), runsPathOf(repo), jobsPathOf(repo, 1)}
+}
+
+func projectPaths() []string {
+	return append([]string{usersPath, tokenAccountPath, userReposPath, projectRootPath, projectDotGitHubPath}, headGatePaths("project")...)
 }
 
 func listRepositories(t *testing.T, client *conformance.GitHubClient) ([]conformance.Repository, error) {
@@ -292,19 +395,23 @@ func repoNames(repositories []conformance.Repository) []string {
 }
 
 func sameRepository(got, want conformance.Repository) bool {
-	return got.Owner == want.Owner && got.Name == want.Name && got.Licence == want.Licence &&
+	return got.Owner == want.Owner && got.Name == want.Name && got.Licence == want.Licence && got.DefaultBranch == want.DefaultBranch &&
 		got.Fork == want.Fork && got.Archived == want.Archived && got.Empty == want.Empty &&
-		slices.Equal(got.Root, want.Root) && slices.Equal(got.DotGitHub, want.DotGitHub) && slices.Equal(got.Docs, want.Docs)
+		slices.Equal(got.Root, want.Root) && slices.Equal(got.DotGitHub, want.DotGitHub) && slices.Equal(got.Docs, want.Docs) &&
+		slices.Equal(got.RequiredChecks, want.RequiredChecks) && slices.Equal(got.ReportedChecks, want.ReportedChecks)
 }
 
 func requireProject(t *testing.T, repositories []conformance.Repository) {
 	t.Helper()
 	want := conformance.Repository{
-		Owner:     testOwner,
-		Name:      "project",
-		Licence:   conformance.RequiredLicence,
-		Root:      []conformance.Entry{file("README.md"), directory(".github")},
-		DotGitHub: []conformance.Entry{file("FUNDING.yml")},
+		Owner:          testOwner,
+		Name:           "project",
+		DefaultBranch:  defaultBranch,
+		Licence:        conformance.RequiredLicence,
+		Root:           []conformance.Entry{file("README.md"), directory(".github")},
+		DotGitHub:      []conformance.Entry{file("FUNDING.yml")},
+		RequiredChecks: []string{"required"},
+		ReportedChecks: []string{"required"},
 	}
 	if len(repositories) != 1 || !sameRepository(repositories[0], want) {
 		t.Fatalf("repositories = %+v, want [%+v]", repositories, want)
@@ -357,70 +464,6 @@ func requireAuthorisedGets(t *testing.T, requests []recordedRequest) {
 	}
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-type faultyBody struct {
-	reader   io.Reader
-	closeErr error
-}
-
-func (b *faultyBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
-
-func (b *faultyBody) Close() error { return b.closeErr }
-
-func staticResponse(r *http.Request, status int, body io.ReadCloser) *http.Response {
-	return &http.Response{StatusCode: status, Header: http.Header{}, Body: body, Request: r}
-}
-
-type transportFault struct {
-	do   func(r *http.Request) (*http.Response, error)
-	want error
-	name string
-}
-
-func transportFaults() []transportFault {
-	return []transportFault{
-		{
-			name: "the request fails",
-			want: errTransport,
-			do:   func(*http.Request) (*http.Response, error) { return nil, errTransport },
-		},
-		{
-			name: "the body cannot be read",
-			want: errBodyRead,
-			do: func(r *http.Request) (*http.Response, error) {
-				body := &faultyBody{reader: io.MultiReader(strings.NewReader(`{"login":`), iotest.ErrReader(errBodyRead))}
-				return staticResponse(r, http.StatusOK, body), nil
-			},
-		},
-		{
-			name: "the body cannot be closed",
-			want: errBodyClose,
-			do: func(r *http.Request) (*http.Response, error) {
-				body := &faultyBody{reader: strings.NewReader(`{"login":"abrosimov","type":"User"}`), closeErr: errBodyClose}
-				return staticResponse(r, http.StatusOK, body), nil
-			},
-		},
-	}
-}
-
-func newFaultyClient(server *httptest.Server, fault transportFault, failures int) (*http.Client, *atomic.Int32) {
-	var calls atomic.Int32
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if int(calls.Add(1)) <= failures {
-			return fault.do(r)
-		}
-		return server.Client().Transport.RoundTrip(r)
-	})
-	return &http.Client{Transport: transport}, &calls
-}
-
-func newFreshConnectionClient() *http.Client {
-	return &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-}
-
 func isSyntaxError(err error) bool {
 	_, ok := errors.AsType[*json.SyntaxError](err)
 	return ok
@@ -431,7 +474,7 @@ func isTypeError(err error) bool {
 	return ok
 }
 
-func TestRepositoriesOfAnOrganisationAreListedWithoutAskingForTheTokensAccount(t *testing.T) {
+func TestRepositoriesAreListedWithTheirTreesAndTheirGate(t *testing.T) {
 	routes := organisationRoutes(repoJSON("alpha", nil), repoJSON("beta", nil))
 	withRootTrees(routes, "alpha", "beta")
 	client, fake := newFakeGitHub(t, routes)
@@ -444,179 +487,24 @@ func TestRepositoriesOfAnOrganisationAreListedWithoutAskingForTheTokensAccount(t
 	if got := repoNames(repositories); !slices.Equal(got, []string{"alpha", "beta"}) {
 		t.Errorf("repositories = %v, want [alpha beta]", got)
 	}
-	requirePaths(t, fake, usersPath, orgReposPath, rootTreeOf("alpha"), rootTreeOf("beta"))
-	wantQuery := url.Values{"type": {"all"}, "per_page": {"100"}, "sort": {"full_name"}}
-	if got := fake.Requests()[1].Query; got.Encode() != wantQuery.Encode() {
-		t.Errorf("listing query = %q, want %q", got.Encode(), wantQuery.Encode())
-	}
+	want := append([]string{usersPath, orgReposPath, rootTreeOf("alpha")}, headGatePaths("alpha")...)
+	want = append(append(want, rootTreeOf("beta")), headGatePaths("beta")...)
+	requirePaths(t, fake, want...)
 }
 
-func TestRepositoriesOfTheTokensOwnAccountKeepOnlyThoseItOwns(t *testing.T) {
-	routes := userRoutes("Abrosimov",
-		repoJSON("mine", map[string]any{"owner": account(testOwner, "User")}),
-		repoJSON("shared", map[string]any{"owner": account("someone-else", "User")}),
-		repoJSON("Cased", map[string]any{"owner": account("ABROSIMOV", "User")}),
-	)
-	withRootTrees(routes, "mine", "Cased")
-	client, fake := newFakeGitHub(t, routes)
+func TestRepositoriesTakeTheRequestedOwnerWhateverTheListingSaysOfIt(t *testing.T) {
+	routes := userRoutes("Abrosimov", repoJSON("Cased", map[string]any{"owner": account("ABROSIMOV", "User")}))
+	withRootTrees(routes, "Cased")
+	client, _ := newFakeGitHub(t, routes)
 
 	repositories, err := listRepositories(t, client)
 
-	if err != nil {
-		t.Fatalf("Repositories: %v", err)
+	if err != nil || len(repositories) != 1 {
+		t.Fatalf("Repositories = %+v, %v; want one repository", repositories, err)
 	}
-	if got := repoNames(repositories); !slices.Equal(got, []string{"mine", "Cased"}) {
-		t.Errorf("repositories = %v, want [mine Cased]: the foreign-owned one dropped, the case difference kept", got)
+	if repositories[0].Owner != testOwner {
+		t.Errorf("Owner = %q, want the requested %q", repositories[0].Owner, testOwner)
 	}
-	for i := range repositories {
-		if repositories[i].Owner != testOwner {
-			t.Errorf("repository %s owner = %q, want %q", repositories[i].Name, repositories[i].Owner, testOwner)
-		}
-	}
-	requirePaths(t, fake, usersPath, tokenAccountPath, userReposPath, rootTreeOf("mine"), rootTreeOf("Cased"))
-	wantQuery := url.Values{"affiliation": {"owner"}, "visibility": {"all"}, "per_page": {"100"}, "sort": {"full_name"}}
-	if got := fake.Requests()[2].Query; got.Encode() != wantQuery.Encode() {
-		t.Errorf("listing query = %q, want %q", got.Encode(), wantQuery.Encode())
-	}
-}
-
-func TestRepositoriesOfAnotherUserFailWithoutListingAnything(t *testing.T) {
-	client, fake := newFakeGitHub(t, userRoutes("token-owner", repoJSON("private", nil)))
-
-	repositories, err := listRepositories(t, client)
-
-	requireFailure(t, repositories, err, conformance.ErrUserNotAuthenticated)
-	want := "listing repositories of " + testOwner + ": " + conformance.ErrUserNotAuthenticated.Error() +
-		" (the token belongs to token-owner)"
-	if err.Error() != want {
-		t.Errorf("err = %q, want %q", err, want)
-	}
-	requirePaths(t, fake, usersPath, tokenAccountPath)
-}
-
-func TestRepositoriesOfAnUnknownOwnerFailWithOwnerNotFound(t *testing.T) {
-	client, fake := newFakeGitHub(t, map[string]handler{usersPath: respond(http.StatusNotFound, `{"message":"Not Found"}`)})
-
-	repositories, err := listRepositories(t, client)
-
-	requireFailure(t, repositories, err, conformance.ErrOwnerNotFound)
-	if want := conformance.ErrOwnerNotFound.Error() + ": " + testOwner; err.Error() != want {
-		t.Errorf("err = %q, want %q", err, want)
-	}
-	if errors.Is(err, conformance.ErrGitHubStatus) {
-		t.Errorf("err = %v, want it not to be reported as an unexpected status", err)
-	}
-	requirePaths(t, fake, usersPath)
-}
-
-func TestRepositoriesOfAnOwnerWithoutRepositoriesIsEmpty(t *testing.T) {
-	client, fake := newFakeGitHub(t, organisationRoutes())
-
-	repositories, err := listRepositories(t, client)
-
-	if err != nil || len(repositories) != 0 {
-		t.Errorf("Repositories = %+v, %v; want no repositories and no error", repositories, err)
-	}
-	requirePaths(t, fake, usersPath, orgReposPath)
-}
-
-func TestRepositoriesFollowsNextLinksThroughEveryPageInOrder(t *testing.T) {
-	routes := organisationRoutes()
-	routes[orgReposPath] = func(_ int, w http.ResponseWriter, r *http.Request) {
-		link := func(page, relation string) string {
-			return "<" + serverURL(r) + orgReposPath + "?per_page=100&sort=full_name&type=all&page=" + page + `>; rel="` + relation + `"`
-		}
-		switch r.URL.Query().Get("page") {
-		case "":
-			w.Header().Set("Link", link("2", "next")+", "+link("3", "last"))
-			writeJSON(w, []map[string]any{repoJSON("first", nil)})
-		case "2":
-			w.Header().Set("Link", strings.Join([]string{link("1", "prev"), link("3", "next"), link("1", "first"), link("3", "last")}, ", "))
-			writeJSON(w, []map[string]any{repoJSON("second", nil)})
-		default:
-			w.Header().Set("Link", link("2", "prev")+", "+link("1", "first"))
-			writeJSON(w, []map[string]any{repoJSON("third", nil)})
-		}
-	}
-	withRootTrees(routes, "first", "second", "third")
-	client, fake := newFakeGitHub(t, routes)
-
-	repositories, err := listRepositories(t, client)
-
-	if err != nil {
-		t.Fatalf("Repositories: %v", err)
-	}
-	if got := repoNames(repositories); !slices.Equal(got, []string{"first", "second", "third"}) {
-		t.Errorf("repositories = %v, want [first second third]", got)
-	}
-	var pages []string
-	for _, request := range fake.Requests() {
-		if request.Path == orgReposPath {
-			pages = append(pages, request.Query.Get("page"))
-		}
-	}
-	if !slices.Equal(pages, []string{"", "2", "3"}) {
-		t.Errorf("pages requested = %q, want the first page and then the links to 2 and 3", pages)
-	}
-	requirePaths(t, fake, usersPath, orgReposPath, orgReposPath, orgReposPath,
-		rootTreeOf("first"), rootTreeOf("second"), rootTreeOf("third"))
-}
-
-func TestRepositoriesRejectsANextLinkItCannotFollow(t *testing.T) {
-	var foreignRequests atomic.Int32
-	foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { foreignRequests.Add(1) }))
-	t.Cleanup(foreign.Close)
-	cases := []struct {
-		target func(r *http.Request) string
-		name   string
-	}{
-		{name: "another host", target: func(*http.Request) string { return foreign.URL + orgReposPath + "?page=2" }},
-		{name: "another scheme", target: func(r *http.Request) string { return "https://" + r.Host + orgReposPath + "?page=2" }},
-		{name: "unparseable target", target: func(*http.Request) string { return "%zz" }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			routes := organisationRoutes()
-			routes[orgReposPath] = func(_ int, w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Link", "<"+tc.target(r)+`>; rel="next"`)
-				writeJSON(w, []map[string]any{repoJSON("ok", nil)})
-			}
-			client, fake := newFakeGitHub(t, routes)
-
-			repositories, err := listRepositories(t, client)
-
-			requireFailure(t, repositories, err, conformance.ErrBrokenPagination)
-			if prefix := "listing repositories of " + testOwner + ": "; !strings.HasPrefix(err.Error(), prefix) {
-				t.Errorf("err = %q, want it to start with %q", err, prefix)
-			}
-			requirePaths(t, fake, usersPath, orgReposPath)
-			if got := foreignRequests.Load(); got != 0 {
-				t.Errorf("the other host received %d requests carrying the token, want 0", got)
-			}
-		})
-	}
-}
-
-func TestRepositoriesFailureOnALaterPageDiscardsEarlierPages(t *testing.T) {
-	routes := organisationRoutes()
-	routes[orgReposPath] = func(attempt int, w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("page") != "" {
-			respond(http.StatusInternalServerError, "boom")(attempt, w, r)
-			return
-		}
-		w.Header().Set("Link", "<"+serverURL(r)+orgReposPath+`?page=2>; rel="next"`)
-		writeJSON(w, []map[string]any{repoJSON("first", nil)})
-	}
-	client, fake := newFakeGitHub(t, routes)
-
-	repositories, err := listRepositories(t, client)
-
-	requireFailure(t, repositories, err, conformance.ErrGitHubStatus)
-	want := "listing repositories of " + testOwner + ": " + conformance.ErrGitHubStatus.Error() + ": 500 boom"
-	if err.Error() != want {
-		t.Errorf("err = %q, want %q", err, want)
-	}
-	requirePaths(t, fake, usersPath, orgReposPath, orgReposPath)
 }
 
 func TestRepositoriesMapsTheLicenceOfEachRepository(t *testing.T) {
@@ -643,7 +531,7 @@ func TestRepositoriesMapsTheLicenceOfEachRepository(t *testing.T) {
 	}
 }
 
-func TestRepositoriesDoesNotReadTheTreesOfForksAndArchivedRepositories(t *testing.T) {
+func TestRepositoriesMakeNoTreeOrChecksRequestsForForksAndArchivedRepositories(t *testing.T) {
 	cases := map[string]map[string]any{
 		"fork":               {"fork": true},
 		"archived":           {"archived": true},
@@ -671,6 +559,9 @@ func TestRepositoriesDoesNotReadTheTreesOfForksAndArchivedRepositories(t *testin
 			if repositories[0].Root != nil || repositories[0].DotGitHub != nil || repositories[0].Docs != nil {
 				t.Errorf("a skipped repository carries trees: %+v", repositories[0])
 			}
+			if repositories[0].RequiredChecks != nil || repositories[0].ReportedChecks != nil {
+				t.Errorf("a skipped repository carries checks: %+v", repositories[0])
+			}
 			requirePaths(t, fake, usersPath, orgReposPath)
 		})
 	}
@@ -694,13 +585,14 @@ func TestRepositoriesTakesAnEmptyRepositoryAsEmptyAndGoesOn(t *testing.T) {
 	if !empty.Empty || !empty.Skipped() {
 		t.Errorf("empty repository = %+v, want Empty and skipped", empty)
 	}
-	if empty.Root != nil || empty.DotGitHub != nil || empty.Docs != nil {
-		t.Errorf("empty repository carries trees: %+v", empty)
+	if empty.Root != nil || empty.DotGitHub != nil || empty.Docs != nil || empty.RequiredChecks != nil || empty.ReportedChecks != nil {
+		t.Errorf("empty repository carries trees or checks: %+v", empty)
 	}
 	if want := []conformance.Entry{file("README.md")}; !slices.Equal(repositories[1].Root, want) {
 		t.Errorf("full repository Root = %+v, want %+v", repositories[1].Root, want)
 	}
-	requirePaths(t, fake, usersPath, orgReposPath, rootTreeOf("empty"), rootTreeOf("full"))
+	want := append([]string{usersPath, orgReposPath, rootTreeOf("empty"), rootTreeOf("full")}, headGatePaths("full")...)
+	requirePaths(t, fake, want...)
 }
 
 func TestRepositoriesReportsAnUnreadableTreeWhereverItIsRefused(t *testing.T) {
@@ -729,11 +621,14 @@ func TestRepositoriesReportsAnUnreadableTreeWhereverItIsRefused(t *testing.T) {
 				if want := testOwner + "/hidden: " + conformance.ErrContentsUnreadable.Error(); err.Error() != want {
 					t.Errorf("err = %q, want %q", err, want)
 				}
-				if errors.Is(err, conformance.ErrGitHubStatus) {
+				if errors.Is(err, github.ErrStatus) {
 					t.Errorf("err = %v, want it not to be reported as an unexpected status", err)
 				}
 				if got := fake.Count(tree.path); got != 1 {
 					t.Errorf("%s requested %d times, want 1", tree.path, got)
+				}
+				if got := fake.Count(rulesPathOf("hidden")); got != 0 {
+					t.Errorf("the gate of the unreadable repository was read %d times, want 0", got)
 				}
 				requireBackoffs(t, fake)
 			})
@@ -756,6 +651,7 @@ func TestRepositoriesReadsTheGitHubAndDocsTreesBySHAAndMapsEntries(t *testing.T)
 		treeEntry("ISSUE_TEMPLATE", "sha-issue-template"), blobEntry("FUNDING.yml"), commitEntry("nested-submodule"),
 	))
 	routes[treeAt("project", docsSHA)] = respondJSON(treeJSON(blobEntry("SECURITY.md")))
+	withGate(routes, "project", passingGate())
 	client, fake := newFakeGitHub(t, routes)
 
 	repositories, err := listRepositories(t, client)
@@ -764,20 +660,23 @@ func TestRepositoriesReadsTheGitHubAndDocsTreesBySHAAndMapsEntries(t *testing.T)
 		t.Fatalf("Repositories: %v", err)
 	}
 	want := conformance.Repository{
-		Owner:   testOwner,
-		Name:    "project",
-		Licence: conformance.RequiredLicence,
+		Owner:         testOwner,
+		Name:          "project",
+		DefaultBranch: defaultBranch,
+		Licence:       conformance.RequiredLicence,
 		Root: []conformance.Entry{
 			file("CONTRIBUTING.md"), directory("src"), file("zeta.txt"), directory(".github"), directory("docs"),
 		},
-		DotGitHub: []conformance.Entry{directory("ISSUE_TEMPLATE"), file("FUNDING.yml")},
-		Docs:      []conformance.Entry{file("SECURITY.md")},
+		DotGitHub:      []conformance.Entry{directory("ISSUE_TEMPLATE"), file("FUNDING.yml")},
+		Docs:           []conformance.Entry{file("SECURITY.md")},
+		RequiredChecks: []string{"required"},
+		ReportedChecks: []string{"required"},
 	}
 	if len(repositories) != 1 || !sameRepository(repositories[0], want) {
 		t.Errorf("repositories = %+v, want [%+v]: submodules and unknown types ignored, order kept", repositories, want)
 	}
-	requirePaths(t, fake, usersPath, orgReposPath,
-		rootTreeOf("project"), treeAt("project", dotGitHubSHA), treeAt("project", docsSHA))
+	requirePaths(t, fake, append([]string{usersPath, orgReposPath, rootTreeOf("project"), treeAt("project", dotGitHubSHA),
+		treeAt("project", docsSHA)}, headGatePaths("project")...)...)
 }
 
 func TestRepositoriesDoesNotReadSubtreesThatAreAbsentOrNotTrees(t *testing.T) {
@@ -796,6 +695,7 @@ func TestRepositoriesDoesNotReadSubtreesThatAreAbsentOrNotTrees(t *testing.T) {
 			routes := organisationRoutes(repoJSON("project", nil))
 			routes[rootTreeOf("project")] = respondJSON(tc.root)
 			routes[treeAt("project", dotGitHubSHA)] = respondJSON(treeJSON(blobEntry("FUNDING.yml")))
+			withGate(routes, "project", passingGate())
 			client, fake := newFakeGitHub(t, routes)
 
 			repositories, err := listRepositories(t, client)
@@ -816,14 +716,20 @@ func TestRepositoriesDoesNotReadSubtreesThatAreAbsentOrNotTrees(t *testing.T) {
 			if tc.wantDotGitHub {
 				wantPaths = append(wantPaths, treeAt("project", dotGitHubSHA))
 			}
-			requirePaths(t, fake, wantPaths...)
+			requirePaths(t, fake, append(wantPaths, headGatePaths("project")...)...)
 		})
 	}
 }
 
-func TestRepositoriesEscapesEachSegmentOfADefaultBranch(t *testing.T) {
+func TestRepositoriesEscapesEachSegmentOfADefaultBranchInEveryPath(t *testing.T) {
+	escaped := "release/1.0%20beta/q%3Fx%23y%25"
+	repo := repoPath("project")
 	routes := organisationRoutes(repoJSON("project", map[string]any{"default_branch": "release/1.0 beta/q?x#y%"}))
-	routes[treeAt("project", "release/1.0%20beta/q%3Fx%23y%25")] = respondJSON(treeJSON())
+	routes[treeAt("project", escaped)] = respondJSON(treeJSON())
+	routes[repo+"/rules/branches/"+escaped] = respondJSON([]map[string]any{})
+	routes[repo+"/git/ref/heads/"+escaped] = respondJSON(map[string]any{"object": map[string]any{"sha": headSHA}})
+	routes[runsPathOf("project")] = runsHandler([]commitJobs{jobsOf(headSHA, "required")})
+	routes[jobsPathOf("project", 1)] = respondJSON(jobsPage(1, []string{"required"}))
 	client, fake := newFakeGitHub(t, routes)
 
 	repositories, err := listRepositories(t, client)
@@ -831,7 +737,8 @@ func TestRepositoriesEscapesEachSegmentOfADefaultBranch(t *testing.T) {
 	if err != nil || len(repositories) != 1 {
 		t.Fatalf("Repositories = %+v, %v; want one repository and no error", repositories, err)
 	}
-	requirePaths(t, fake, usersPath, orgReposPath, treeAt("project", "release/1.0%20beta/q%3Fx%23y%25"))
+	requirePaths(t, fake, usersPath, orgReposPath, treeAt("project", escaped), repo+"/rules/branches/"+escaped,
+		repo+"/git/ref/heads/"+escaped, runsPathOf("project"), jobsPathOf("project", 1))
 }
 
 func TestRepositoriesSendsEveryRequestAsAnAuthorisedGet(t *testing.T) {
@@ -844,22 +751,431 @@ func TestRepositoriesSendsEveryRequestAsAnAuthorisedGet(t *testing.T) {
 			t.Fatalf("Repositories: %v", err)
 		}
 		requireProject(t, repositories)
-		requirePaths(t, fake, usersPath, tokenAccountPath, userReposPath, projectRootPath, projectDotGitHubPath)
+		requirePaths(t, fake, projectPaths()...)
 		requireAuthorisedGets(t, fake.Requests())
 	})
 
-	t.Run("organisation owner", func(t *testing.T) {
+	t.Run("organisation owner with a merged pull request to read", func(t *testing.T) {
 		routes := organisationRoutes(repoJSON("project", nil))
-		withProjectTrees(routes)
+		routes[rootTreeOf("project")] = respondJSON(treeJSON())
+		withGate(routes, "project", fullGate())
 		client, fake := newFakeGitHub(t, routes)
 
 		if _, err := listRepositories(t, client); err != nil {
 			t.Fatalf("Repositories: %v", err)
 		}
 
-		requirePaths(t, fake, usersPath, orgReposPath, projectRootPath, projectDotGitHubPath)
+		want := append([]string{usersPath, orgReposPath, rootTreeOf("project")}, headGatePaths("project")...)
+		want = append(want, pullsPathOf("project"), runsPathOf("project"), jobsPathOf("project", 2))
+		requirePaths(t, fake, want...)
 		requireAuthorisedGets(t, fake.Requests())
 	})
+}
+
+func requireGate(t *testing.T, repositories []conformance.Repository, wantRequired, wantReported []string) {
+	t.Helper()
+	if len(repositories) != 1 {
+		t.Fatalf("got %d repositories, want 1: %+v", len(repositories), repositories)
+	}
+	if got := repositories[0].RequiredChecks; !slices.Equal(got, wantRequired) {
+		t.Errorf("RequiredChecks = %q, want %q", got, wantRequired)
+	}
+	if got := repositories[0].ReportedChecks; !slices.Equal(got, wantReported) {
+		t.Errorf("ReportedChecks = %q, want %q", got, wantReported)
+	}
+}
+
+func projectWithGate(t *testing.T, g gate) (*fakeGitHub, []conformance.Repository, error) {
+	t.Helper()
+	routes := organisationRoutes(repoJSON("project", nil))
+	routes[rootTreeOf("project")] = respondJSON(treeJSON())
+	withGate(routes, "project", g)
+	client, fake := newFakeGitHub(t, routes)
+	repositories, err := listRepositories(t, client)
+	return fake, repositories, err
+}
+
+func unreportedChecks(repositories []conformance.Repository) []conformance.Violation {
+	var found []conformance.Violation
+	for _, violation := range conformance.Check(repositories).Violations {
+		if violation.Rule == conformance.RuleUnreportedChecks {
+			found = append(found, violation)
+		}
+	}
+	return found
+}
+
+func fullGate() gate {
+	return gate{
+		head:    headSHA,
+		rules:   []map[string]any{statusRule("lint")},
+		commits: []commitJobs{jobsOf(headSHA, "required"), jobsOf(pullSHA, "lint")},
+		pulls:   pagedPulls([]map[string]any{closedPull(7, pullSHA, "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z")}),
+	}
+}
+
+func TestRepositoriesReadsNoPullRequestWhenTheHeadReportsEveryRequiredCheck(t *testing.T) {
+	g := gate{
+		head:    headSHA,
+		rules:   []map[string]any{statusRule("lint", "required")},
+		commits: []commitJobs{jobsOf(headSHA, "required", "lint", "lint", "build")},
+	}
+
+	fake, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"lint", "required"}, []string{"build", "lint", "required"})
+	if got := fake.Count(pullsPathOf("project")); got != 0 {
+		t.Errorf("closed pull requests requested %d times, want 0", got)
+	}
+	if found := unreportedChecks(repositories); len(found) != 0 {
+		t.Errorf("violations = %+v, want none", found)
+	}
+}
+
+func TestRepositoriesFallBackToTheLastMergedPullRequestWhenTheHeadLacksACheck(t *testing.T) {
+	g := gate{
+		head:    headSHA,
+		rules:   []map[string]any{statusRule("lint")},
+		commits: []commitJobs{jobsOf(headSHA, "required", "build"), jobsOf(pullSHA, "lint", "build")},
+		pulls:   pagedPulls([]map[string]any{closedPull(7, pullSHA, "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z")}),
+	}
+
+	fake, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"lint", "required"}, []string{"build", "lint", "required"})
+	if found := unreportedChecks(repositories); len(found) != 0 {
+		t.Errorf("violations = %+v, want none: the merged pull request ran lint", found)
+	}
+	requests := fake.Requests()
+	if got := requests[len(requests)-3].Path; got != pullsPathOf("project") {
+		t.Errorf("paths = %v, want the closed pull requests read after the head's jobs", fake.Paths())
+	}
+	if got := requests[len(requests)-2].Query.Get("head_sha"); got != pullSHA {
+		t.Errorf("runs of the pull request requested for %q, want %q", got, pullSHA)
+	}
+}
+
+func TestRepositoriesNamesTheRequiredCheckThatNeitherCommitReports(t *testing.T) {
+	merged := closedPull(7, pullSHA, "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z")
+	unmerged := []map[string]any{
+		closedPull(7, pullSHA, "2026-01-02T00:00:00Z", ""),
+		closedPull(6, "sha-six", "2026-01-01T00:00:00Z", ""),
+	}
+	cases := []struct {
+		name    string
+		pulls   handler
+		commits []commitJobs
+	}{
+		{
+			name:    "the merged pull request lacks it too",
+			commits: []commitJobs{jobsOf(headSHA, "lint"), jobsOf(pullSHA, "test")},
+			pulls:   pagedPulls([]map[string]any{merged}),
+		},
+		{
+			name:    "no pull request was ever merged",
+			commits: []commitJobs{jobsOf(headSHA, "lint")},
+			pulls:   pagedPulls([]map[string]any{}),
+		},
+		{
+			name:    "every closed pull request was closed unmerged",
+			commits: []commitJobs{jobsOf(headSHA, "lint")},
+			pulls:   pagedPulls(unmerged),
+		},
+		{
+			name:    "the head has no workflow run at all",
+			commits: []commitJobs{jobsOf("sha-elsewhere", "required")},
+			pulls:   pagedPulls([]map[string]any{}),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gate{head: headSHA, rules: []map[string]any{}, commits: tc.commits, pulls: tc.pulls}
+
+			_, repositories, err := projectWithGate(t, g)
+
+			if err != nil {
+				t.Fatalf("Repositories: %v", err)
+			}
+			found := unreportedChecks(repositories)
+			if len(found) != 1 || !strings.HasPrefix(found[0].Detail, "required reported by no GitHub Actions job on the head of main") {
+				t.Errorf("violations = %+v, want one naming required", found)
+			}
+		})
+	}
+}
+
+func TestRepositoriesAddsTheContextsOfEveryStatusRuleToTheBaselineSortedWithoutDuplicates(t *testing.T) {
+	g := gate{
+		head: headSHA,
+		rules: []map[string]any{
+			{"type": "pull_request", "parameters": map[string]any{"required_approving_review_count": 1}},
+			statusRule("test", "lint", "required"),
+			{"type": "deletion", "parameters": map[string]any{"required_status_checks": []map[string]string{{"context": "decoy"}}}},
+			statusRule("lint", "Zeta"),
+		},
+		commits: []commitJobs{jobsOf(headSHA, "Zeta", "lint", "required", "test")},
+	}
+
+	_, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"Zeta", "lint", "required", "test"}, []string{"Zeta", "lint", "required", "test"})
+}
+
+func TestRepositoriesRequireTheGateCheckWhateverTheRulesetsList(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules []map[string]any
+		want  []string
+	}{
+		{"the rules list nothing", []map[string]any{}, []string{"required"}},
+		{"the rules list another check", []map[string]any{statusRule("lint")}, []string{"lint", "required"}},
+		{"the rules list the gate check themselves", []map[string]any{statusRule("required")}, []string{"required"}},
+		{"the rules list both, twice over", []map[string]any{statusRule("required", "lint"), statusRule("lint")}, []string{"lint", "required"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gate{head: headSHA, rules: tc.rules, commits: []commitJobs{jobsOf(headSHA, "lint", "required")}}
+
+			_, repositories, err := projectWithGate(t, g)
+
+			if err != nil {
+				t.Fatalf("Repositories: %v", err)
+			}
+			requireGate(t, repositories, tc.want, []string{"lint", "required"})
+		})
+	}
+}
+
+func TestRepositoriesPicksTheLastMergedPullRequestByMergeTimeNotByUpdateOrder(t *testing.T) {
+	g := gate{
+		head:    headSHA,
+		rules:   []map[string]any{statusRule("lint")},
+		commits: []commitJobs{jobsOf(headSHA, "required"), jobsOf("sha-merged-last", "lint")},
+		pulls: pagedPulls([]map[string]any{
+			closedPull(9, "sha-closed-unmerged", "2026-01-05T13:00:00Z", ""),
+			closedPull(8, "sha-merged-early-updated-late", "2026-01-05T12:00:00Z", "2026-01-05T08:00:00Z"),
+			closedPull(7, "sha-merged-last", "2026-01-05T11:00:00Z", "2026-01-05T11:00:00Z"),
+			closedPull(6, "sha-ancient", "2026-01-05T07:00:00Z", "2026-01-05T07:00:00Z"),
+		}),
+	}
+
+	fake, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"lint", "required"}, []string{"lint", "required"})
+	var asked []string
+	for _, request := range fake.Requests() {
+		if request.Path == runsPathOf("project") {
+			asked = append(asked, request.Query.Get("head_sha"))
+		}
+	}
+	if !slices.Equal(asked, []string{headSHA, "sha-merged-last"}) {
+		t.Errorf("runs requested for %q, want the head and then the pull request merged last", asked)
+	}
+}
+
+func TestRepositoriesStopsPagingOnceAPullRequestWasUpdatedBeforeTheLatestMerge(t *testing.T) {
+	pageOne := []map[string]any{
+		closedPull(8, "sha-eight", "2026-01-05T12:00:00Z", "2026-01-05T08:00:00Z"),
+		closedPull(7, pullSHA, "2026-01-05T11:00:00Z", "2026-01-05T11:00:00Z"),
+		closedPull(6, "sha-six", "2026-01-05T07:00:00Z", "2026-01-05T07:00:00Z"),
+	}
+	pageTwo := []map[string]any{closedPull(5, "sha-five", "2026-01-05T06:00:00Z", "2026-01-05T06:00:00Z")}
+	g := gate{
+		head:    headSHA,
+		rules:   []map[string]any{statusRule("lint")},
+		commits: []commitJobs{jobsOf(headSHA, "required"), jobsOf(pullSHA, "lint")},
+		pulls:   pagedPulls(pageOne, pageTwo),
+	}
+
+	fake, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"lint", "required"}, []string{"lint", "required"})
+	if got := fake.Count(pullsPathOf("project")); got != 1 {
+		t.Errorf("closed pull requests requested %d times, want 1: the second page cannot hold a later merge", got)
+	}
+}
+
+func TestRepositoriesPagesOnWhileEveryPullRequestWasUpdatedAfterTheLatestMerge(t *testing.T) {
+	pageOne := []map[string]any{
+		closedPull(9, "sha-nine", "2026-01-05T13:00:00Z", ""),
+		closedPull(8, "sha-eight", "2026-01-05T12:00:00Z", "2026-01-05T08:00:00Z"),
+	}
+	pageTwo := []map[string]any{
+		closedPull(7, pullSHA, "2026-01-05T11:00:00Z", "2026-01-05T11:00:00Z"),
+		closedPull(6, "sha-six", "2026-01-05T07:00:00Z", "2026-01-05T07:00:00Z"),
+	}
+	g := gate{
+		head:    headSHA,
+		rules:   []map[string]any{statusRule("lint")},
+		commits: []commitJobs{jobsOf(headSHA, "required"), jobsOf(pullSHA, "lint")},
+		pulls:   pagedPulls(pageOne, pageTwo),
+	}
+
+	fake, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"lint", "required"}, []string{"lint", "required"})
+	if got := fake.Count(pullsPathOf("project")); got != 2 {
+		t.Errorf("closed pull requests requested %d times, want 2", got)
+	}
+}
+
+func TestRepositoriesReadsEveryClosedPageWhenNoPullRequestWasMerged(t *testing.T) {
+	g := gate{
+		head:    headSHA,
+		rules:   []map[string]any{},
+		commits: []commitJobs{jobsOf(headSHA, "lint")},
+		pulls: pagedPulls(
+			[]map[string]any{closedPull(3, "sha-three", "2026-01-03T00:00:00Z", "")},
+			[]map[string]any{closedPull(2, "sha-two", "2026-01-02T00:00:00Z", "")},
+			[]map[string]any{closedPull(1, "sha-one", "2026-01-01T00:00:00Z", "")},
+		),
+	}
+
+	fake, repositories, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	requireGate(t, repositories, []string{"required"}, []string{"lint"})
+	if got := fake.Count(pullsPathOf("project")); got != 3 {
+		t.Errorf("closed pull requests requested %d times, want 3", got)
+	}
+}
+
+func TestRepositoriesAsksForTheClosedPullRequestsIntoTheDefaultBranch(t *testing.T) {
+	g := gate{head: headSHA, rules: []map[string]any{}, commits: []commitJobs{jobsOf(headSHA, "lint")}, pulls: pagedPulls([]map[string]any{})}
+
+	fake, _, err := projectWithGate(t, g)
+
+	if err != nil {
+		t.Fatalf("Repositories: %v", err)
+	}
+	var query url.Values
+	for _, request := range fake.Requests() {
+		if request.Path == pullsPathOf("project") {
+			query = request.Query
+		}
+	}
+	if query.Get("state") != "closed" || query.Get("base") != defaultBranch {
+		t.Errorf("query = %q, want the closed pull requests into %s", query.Encode(), defaultBranch)
+	}
+}
+
+func TestRepositoriesGatesEachRepositoryOnItsOwn(t *testing.T) {
+	routes := organisationRoutes(repoJSON("good", nil), repoJSON("bad", nil))
+	routes[rootTreeOf("good")] = respondJSON(treeJSON())
+	routes[rootTreeOf("bad")] = respondJSON(treeJSON())
+	withGate(routes, "good", passingGate())
+	withGate(routes, "bad", gate{
+		head: headSHA, rules: []map[string]any{}, commits: []commitJobs{jobsOf(headSHA, "lint")}, pulls: pagedPulls([]map[string]any{}),
+	})
+	client, _ := newFakeGitHub(t, routes)
+
+	repositories, err := listRepositories(t, client)
+
+	if err != nil || len(repositories) != 2 {
+		t.Fatalf("Repositories = %+v, %v; want two repositories", repositories, err)
+	}
+	found := unreportedChecks(repositories)
+	if len(found) != 1 || found[0].Repository != testOwner+"/bad" {
+		t.Errorf("violations = %+v, want one, for the repository whose gate is unreported", found)
+	}
+}
+
+type refusalTarget struct {
+	name       string
+	permission string
+	path       string
+	onlySHA    string
+}
+
+func refusalTargets() []refusalTarget {
+	return []refusalTarget{
+		{name: "rules", permission: "Metadata", path: rulesPathOf("project")},
+		{name: "git ref", permission: "Contents", path: refPathOf("project")},
+		{name: "runs of the head", permission: "Actions", path: runsPathOf("project"), onlySHA: headSHA},
+		{name: "jobs of the head", permission: "Actions", path: jobsPathOf("project", 1)},
+		{name: "closed pull requests", permission: "Pull requests", path: pullsPathOf("project")},
+		{name: "runs of the pull request", permission: "Actions", path: runsPathOf("project"), onlySHA: pullSHA},
+		{name: "jobs of the pull request", permission: "Actions", path: jobsPathOf("project", 2)},
+	}
+}
+
+func refusingForSHA(sha string, refusal, normal handler) handler {
+	return func(attempt int, w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("head_sha") == sha {
+			refusal(attempt, w, r)
+			return
+		}
+		normal(attempt, w, r)
+	}
+}
+
+func refuseAt(t *testing.T, target refusalTarget, refusal handler) (*conformance.GitHubClient, *fakeGitHub) {
+	t.Helper()
+	routes := organisationRoutes(repoJSON("project", nil))
+	routes[rootTreeOf("project")] = respondJSON(treeJSON())
+	withGate(routes, "project", fullGate())
+	if target.onlySHA != "" {
+		refusal = refusingForSHA(target.onlySHA, refusal, routes[target.path])
+	}
+	routes[target.path] = refusal
+	return newFakeGitHub(t, routes)
+}
+
+func TestRepositoriesNamesThePermissionAMissingOneRefusesAt(t *testing.T) {
+	for _, target := range refusalTargets() {
+		for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+			t.Run(target.name+" "+strconv.Itoa(status), func(t *testing.T) {
+				client, fake := refuseAt(t, target, respond(status, `{"message":"Resource not accessible by personal access token"}`))
+
+				repositories, err := listRepositories(t, client)
+
+				requireFailure(t, repositories, err, github.ErrPermission)
+				if want := "(" + target.permission + ": read)"; !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %q, want it to name %s", err, want)
+				}
+				if got := github.StatusOf(err); got != status {
+					t.Errorf("StatusOf(err) = %d, want %d", got, status)
+				}
+				requireBackoffs(t, fake)
+			})
+		}
+	}
+}
+
+func TestRepositoriesDoesNotBlameAPermissionForARateLimit(t *testing.T) {
+	limited := respondWithHeaders(http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0"}, `{"message":"rate limit"}`)
+	for _, target := range refusalTargets() {
+		t.Run(target.name, func(t *testing.T) {
+			client, _ := refuseAt(t, target, limited)
+
+			repositories, err := listRepositories(t, client)
+
+			requireFailure(t, repositories, err, github.ErrStatus)
+			if errors.Is(err, github.ErrPermission) || strings.Contains(err.Error(), ": read)") {
+				t.Errorf("err = %q, want no permission wording for a spent rate limit", err)
+			}
+		})
+	}
 }
 
 func TestNewGitHubClientTrimsATrailingSlashFromTheBaseURL(t *testing.T) {
@@ -872,13 +1188,12 @@ func TestNewGitHubClientTrimsATrailingSlashFromTheBaseURL(t *testing.T) {
 		t.Fatalf("Repositories: %v", err)
 	}
 	requireProject(t, repositories)
-	requirePaths(t, fake, usersPath, tokenAccountPath, userReposPath, projectRootPath, projectDotGitHubPath)
+	requirePaths(t, fake, projectPaths()...)
 }
 
-func TestRepositoriesRetriesATransientStatusOnEveryKindOfRequest(t *testing.T) {
-	paths := []string{usersPath, tokenAccountPath, userReposPath, projectRootPath, projectDotGitHubPath}
+func TestRepositoriesRetriesATransientStatusOnEveryRequestOfARepository(t *testing.T) {
 	statuses := []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout}
-	for _, path := range paths {
+	for _, path := range projectPaths() {
 		for _, status := range statuses {
 			t.Run(strconv.Itoa(status)+" on "+path, func(t *testing.T) {
 				routes := projectRoutes()
@@ -900,40 +1215,20 @@ func TestRepositoriesRetriesATransientStatusOnEveryKindOfRequest(t *testing.T) {
 	}
 }
 
-func TestRepositoriesGivesEveryRequestItsOwnRetryBudget(t *testing.T) {
-	routes := projectRoutes()
-	paths := []string{usersPath, tokenAccountPath, userReposPath, projectRootPath, projectDotGitHubPath}
-	for _, path := range paths {
-		routes[path] = failThenServe(2, http.StatusBadGateway, routes[path])
-	}
-	client, fake := newFakeGitHub(t, routes)
-
-	repositories, err := listRepositories(t, client)
-
-	if err != nil {
-		t.Fatalf("Repositories: %v", err)
-	}
-	requireProject(t, repositories)
-	for _, path := range paths {
-		if got := fake.Count(path); got != 3 {
-			t.Errorf("%s requested %d times, want 3", path, got)
-		}
-	}
-	requireBackoffs(t, fake, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2)
-}
-
-func TestRepositoriesGivesUpAfterThreeAttemptsAndReportsTheLastStatus(t *testing.T) {
+func TestRepositoriesGivesUpAfterThreeAttemptsAndNamesTheFailedRequest(t *testing.T) {
+	project := testOwner + "/project"
 	cases := []struct {
 		name   string
 		path   string
 		prefix string
 		status int
 	}{
-		{"owner lookup", usersPath, "looking up " + testOwner, http.StatusBadGateway},
-		{"token account lookup", tokenAccountPath, "looking up the token's account", http.StatusServiceUnavailable},
-		{"listing page", userReposPath, "listing repositories of " + testOwner, http.StatusGatewayTimeout},
-		{"root tree", projectRootPath, "reading the tree main of " + testOwner + "/project", http.StatusBadGateway},
-		{"subtree", projectDotGitHubPath, "reading the tree " + dotGitHubSHA + " of " + testOwner + "/project", http.StatusServiceUnavailable},
+		{"root tree", projectRootPath, "reading the tree main of " + project, http.StatusBadGateway},
+		{"subtree", projectDotGitHubPath, "reading the tree " + dotGitHubSHA + " of " + project, http.StatusServiceUnavailable},
+		{"rules", rulesPathOf("project"), "listing the rules of main in " + project, http.StatusGatewayTimeout},
+		{"git ref", refPathOf("project"), "reading the head of main in " + project, http.StatusBadGateway},
+		{"runs", runsPathOf("project"), "listing workflow runs of " + project, http.StatusServiceUnavailable},
+		{"jobs", jobsPathOf("project", 1), "listing the jobs of run 1 of " + project, http.StatusGatewayTimeout},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -943,8 +1238,8 @@ func TestRepositoriesGivesUpAfterThreeAttemptsAndReportsTheLastStatus(t *testing
 
 			repositories, err := listRepositories(t, client)
 
-			requireFailure(t, repositories, err, conformance.ErrGitHubStatus)
-			want := tc.prefix + ": " + conformance.ErrGitHubStatus.Error() + ": " + strconv.Itoa(tc.status) + " upstream timed out"
+			requireFailure(t, repositories, err, github.ErrStatus)
+			want := tc.prefix + ": " + github.ErrStatus.Error() + ": " + strconv.Itoa(tc.status) + " upstream timed out"
 			if err.Error() != want {
 				t.Errorf("err = %q, want %q", err, want)
 			}
@@ -962,19 +1257,15 @@ func TestRepositoriesAttemptsOtherFailuresOnce(t *testing.T) {
 		path   string
 		status int
 	}{
-		{conformance.ErrGitHubStatus, usersPath, http.StatusInternalServerError},
-		{conformance.ErrGitHubStatus, usersPath, http.StatusUnauthorized},
-		{conformance.ErrOwnerNotFound, usersPath, http.StatusNotFound},
-		{conformance.ErrGitHubStatus, tokenAccountPath, http.StatusUnauthorized},
-		{conformance.ErrGitHubStatus, tokenAccountPath, http.StatusForbidden},
-		{conformance.ErrGitHubStatus, userReposPath, http.StatusInternalServerError},
-		{conformance.ErrGitHubStatus, userReposPath, http.StatusUnauthorized},
-		{conformance.ErrGitHubStatus, userReposPath, http.StatusNotFound},
-		{conformance.ErrGitHubStatus, projectRootPath, http.StatusInternalServerError},
+		{github.ErrStatus, projectRootPath, http.StatusInternalServerError},
 		{conformance.ErrContentsUnreadable, projectRootPath, http.StatusForbidden},
 		{conformance.ErrContentsUnreadable, projectRootPath, http.StatusNotFound},
-		{conformance.ErrGitHubStatus, projectDotGitHubPath, http.StatusInternalServerError},
+		{github.ErrStatus, projectDotGitHubPath, http.StatusInternalServerError},
 		{conformance.ErrContentsUnreadable, projectDotGitHubPath, http.StatusNotFound},
+		{github.ErrStatus, rulesPathOf("project"), http.StatusInternalServerError},
+		{github.ErrStatus, refPathOf("project"), http.StatusUnauthorized},
+		{github.ErrStatus, runsPathOf("project"), http.StatusInternalServerError},
+		{github.ErrStatus, jobsPathOf("project", 1), http.StatusUnauthorized},
 	}
 	for _, tc := range cases {
 		t.Run(strconv.Itoa(tc.status)+" on "+tc.path, func(t *testing.T) {
@@ -993,187 +1284,6 @@ func TestRepositoriesAttemptsOtherFailuresOnce(t *testing.T) {
 	}
 }
 
-func TestRepositoriesRetriesAConnectionDroppedByTheServer(t *testing.T) {
-	routes := projectRoutes()
-	routes[usersPath] = sequence(dropConnection, routes[usersPath])
-	fake, server := startFakeGitHub(t, routes)
-	client := conformance.NewGitHubClient(newFreshConnectionClient(), server.URL, testToken, fake.Backoff)
-
-	repositories, err := listRepositories(t, client)
-
-	if err != nil {
-		t.Fatalf("Repositories: %v", err)
-	}
-	requireProject(t, repositories)
-	if got := fake.Count(usersPath); got != 2 {
-		t.Errorf("%s requested %d times, want 2", usersPath, got)
-	}
-	requireBackoffs(t, fake, 1)
-}
-
-func TestRepositoriesGivesUpOnAServerThatKeepsDroppingTheConnection(t *testing.T) {
-	routes := projectRoutes()
-	routes[usersPath] = dropConnection
-	fake, server := startFakeGitHub(t, routes)
-	client := conformance.NewGitHubClient(newFreshConnectionClient(), server.URL, testToken, fake.Backoff)
-
-	repositories, err := listRepositories(t, client)
-
-	if _, ok := errors.AsType[*url.Error](err); !ok {
-		t.Fatalf("err = %v, want a *url.Error", err)
-	}
-	if repositories != nil || strings.Contains(err.Error(), testToken) {
-		t.Errorf("repositories = %+v, err = %q; want none and no token", repositories, err)
-	}
-	if got := fake.Count(usersPath); got != 3 {
-		t.Errorf("%s requested %d times, want 3", usersPath, got)
-	}
-	requireBackoffs(t, fake, 1, 2)
-}
-
-func TestRepositoriesRetriesARequestThatTimesOut(t *testing.T) {
-	routes := projectRoutes()
-	routes[usersPath] = sequence(blockUntilAbandoned, routes[usersPath])
-	fake, server := startFakeGitHub(t, routes)
-	httpClient := &http.Client{Transport: server.Client().Transport, Timeout: 250 * time.Millisecond}
-	client := conformance.NewGitHubClient(httpClient, server.URL, testToken, fake.Backoff)
-
-	repositories, err := listRepositories(t, client)
-
-	if err != nil {
-		t.Fatalf("Repositories: %v", err)
-	}
-	requireProject(t, repositories)
-	requireBackoffs(t, fake, 1)
-}
-
-func TestRepositoriesRetriesATransportFailureOfAnyKind(t *testing.T) {
-	for _, fault := range transportFaults() {
-		t.Run(fault.name, func(t *testing.T) {
-			fake, server := startFakeGitHub(t, projectRoutes())
-			httpClient, _ := newFaultyClient(server, fault, 1)
-			client := conformance.NewGitHubClient(httpClient, server.URL, testToken, fake.Backoff)
-
-			repositories, err := listRepositories(t, client)
-
-			if err != nil {
-				t.Fatalf("Repositories: %v", err)
-			}
-			requireProject(t, repositories)
-			requireBackoffs(t, fake, 1)
-		})
-	}
-}
-
-func TestRepositoriesGivesUpAfterThreeTransportFailures(t *testing.T) {
-	for _, fault := range transportFaults() {
-		t.Run(fault.name, func(t *testing.T) {
-			fake, server := startFakeGitHub(t, nil)
-			httpClient, calls := newFaultyClient(server, fault, 3)
-			client := conformance.NewGitHubClient(httpClient, server.URL, testToken, fake.Backoff)
-
-			repositories, err := listRepositories(t, client)
-
-			requireFailure(t, repositories, err, fault.want)
-			if prefix := "looking up " + testOwner + ": "; !strings.HasPrefix(err.Error(), prefix) {
-				t.Errorf("err = %q, want it to start with %q", err, prefix)
-			}
-			if got := calls.Load(); got != 3 {
-				t.Errorf("transport called %d times, want 3", got)
-			}
-			requireBackoffs(t, fake, 1, 2)
-		})
-	}
-}
-
-func TestRepositoriesRetriesAnUnreachableServerThreeTimes(t *testing.T) {
-	fake, server := startFakeGitHub(t, nil)
-	client := conformance.NewGitHubClient(server.Client(), server.URL, testToken, fake.Backoff)
-	server.Close()
-
-	repositories, err := listRepositories(t, client)
-
-	if _, ok := errors.AsType[*url.Error](err); !ok {
-		t.Fatalf("err = %v, want a *url.Error", err)
-	}
-	if repositories != nil || strings.Contains(err.Error(), testToken) {
-		t.Errorf("repositories = %+v, err = %q; want none and no token", repositories, err)
-	}
-	requireBackoffs(t, fake, 1, 2)
-}
-
-func TestRepositoriesDoesNotRetryARequestThatCannotBeBuilt(t *testing.T) {
-	var retries []int
-	backoff := func(retry int) time.Duration {
-		retries = append(retries, retry)
-		return 0
-	}
-	client := conformance.NewGitHubClient(http.DefaultClient, "http://bad host", testToken, backoff)
-
-	repositories, err := listRepositories(t, client)
-
-	if err == nil {
-		t.Fatal("err = nil, want an error")
-	}
-	if repositories != nil || strings.Contains(err.Error(), testToken) {
-		t.Errorf("repositories = %+v, err = %q; want none and no token", repositories, err)
-	}
-	if len(retries) != 0 {
-		t.Errorf("Backoff called with %v, want no retries: a malformed base URL does not heal", retries)
-	}
-}
-
-func TestRepositoriesStopsWaitingToRetryWhenTheContextIsCancelled(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var calls int
-		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			calls++
-			return staticResponse(r, http.StatusBadGateway, io.NopCloser(strings.NewReader("bad gateway"))), nil
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		var retries []int
-		backoff := func(retry int) time.Duration {
-			retries = append(retries, retry)
-			cancel()
-			return time.Hour
-		}
-		client := conformance.NewGitHubClient(&http.Client{Transport: transport}, unreachableBaseURL, testToken, backoff)
-
-		repositories, err := client.Repositories(ctx, testOwner)
-
-		requireFailure(t, repositories, err, context.Canceled)
-		want := "looking up " + testOwner + ": waiting to retry the GitHub API: context canceled"
-		if err.Error() != want {
-			t.Errorf("err = %q, want %q", err, want)
-		}
-		if calls != 1 || !slices.Equal(retries, []int{1}) {
-			t.Errorf("requests = %d, backoffs = %v; want 1 request and a single backoff for retry 1", calls, retries)
-		}
-	})
-}
-
-func TestRepositoriesDoesNotRetryOnceTheContextIsDone(t *testing.T) {
-	fake, server := startFakeGitHub(t, projectRoutes())
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var calls atomic.Int32
-	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
-		calls.Add(1)
-		cancel()
-		return nil, errTransport
-	})
-	client := conformance.NewGitHubClient(&http.Client{Transport: transport}, server.URL, testToken, fake.Backoff)
-
-	repositories, err := client.Repositories(ctx, testOwner)
-
-	requireFailure(t, repositories, err, errTransport)
-	if got := calls.Load(); got != 1 {
-		t.Errorf("transport called %d times, want 1", got)
-	}
-	requireBackoffs(t, fake)
-}
-
 func TestRepositoriesWithACancelledContextMakeNoRequest(t *testing.T) {
 	client, fake := newFakeGitHub(t, projectRoutes())
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1186,98 +1296,8 @@ func TestRepositoriesWithACancelledContextMakeNoRequest(t *testing.T) {
 	requireBackoffs(t, fake)
 }
 
-func TestNewGitHubClientWithoutABackoffWaitsOneSecondThenTwo(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return staticResponse(r, http.StatusBadGateway, io.NopCloser(strings.NewReader("bad gateway"))), nil
-		})
-		client := conformance.NewGitHubClient(&http.Client{Transport: transport}, unreachableBaseURL, testToken, nil)
-		start := time.Now()
-
-		_, err := listRepositories(t, client)
-
-		if !errors.Is(err, conformance.ErrGitHubStatus) {
-			t.Fatalf("err = %v, want %v", err, conformance.ErrGitHubStatus)
-		}
-		if got := time.Since(start); got != 3*time.Second {
-			t.Errorf("waited %s over three attempts, want 3s (1s, then 2s)", got)
-		}
-	})
-}
-
-func TestRepositoriesBoundsTheResponseSize(t *testing.T) {
-	padded := func(body string, size int) string { return body + strings.Repeat(" ", size-len(body)) }
-	wantPrefix := "listing repositories of " + testOwner + ": "
-
-	t.Run("exactly at the limit is accepted", func(t *testing.T) {
-		routes := organisationRoutes()
-		routes[orgReposPath] = respond(http.StatusOK, padded("[]", maxResponseBytes))
-		client, _ := newFakeGitHub(t, routes)
-
-		repositories, err := listRepositories(t, client)
-
-		if err != nil || len(repositories) != 0 {
-			t.Errorf("Repositories = %+v, %v; want no repositories and no error", repositories, err)
-		}
-	})
-
-	cases := map[string]struct {
-		body   string
-		status int
-	}{
-		"one byte over the limit":                 {padded("[]", maxResponseBytes+1), http.StatusOK},
-		"an oversized body of a retryable status": {strings.Repeat("x", maxResponseBytes+1), http.StatusBadGateway},
-	}
-	for name, tc := range cases {
-		t.Run(name+" is rejected without a retry", func(t *testing.T) {
-			routes := organisationRoutes()
-			routes[orgReposPath] = respond(tc.status, tc.body)
-			client, fake := newFakeGitHub(t, routes)
-
-			repositories, err := listRepositories(t, client)
-
-			requireFailure(t, repositories, err, conformance.ErrResponseTooLarge)
-			if want := wantPrefix + conformance.ErrResponseTooLarge.Error(); err.Error() != want {
-				t.Errorf("err = %q, want %q", err, want)
-			}
-			if got := fake.Count(orgReposPath); got != 1 {
-				t.Errorf("%s requested %d times, want 1", orgReposPath, got)
-			}
-			requireBackoffs(t, fake)
-		})
-	}
-}
-
-func TestRepositoriesQuotesOnlyTheStartOfAnErrorBody(t *testing.T) {
-	longBody := strings.Repeat("x", maxExcerptBytes)
-	cases := []struct {
-		name string
-		body string
-		want string
-	}{
-		{"a body of exactly the limit is whole", longBody, longBody},
-		{"one byte over the limit is cut", longBody + "x", longBody + "…"},
-		{"a far longer body is cut", strings.Repeat("x", 5000), longBody + "…"},
-		{"surrounding whitespace is trimmed", "  \n gone wrong\n", "gone wrong"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			routes := organisationRoutes()
-			routes[orgReposPath] = respond(http.StatusInternalServerError, tc.body)
-			client, _ := newFakeGitHub(t, routes)
-
-			repositories, err := listRepositories(t, client)
-
-			requireFailure(t, repositories, err, conformance.ErrGitHubStatus)
-			want := "listing repositories of " + testOwner + ": " + conformance.ErrGitHubStatus.Error() + ": 500 " + tc.want
-			if err.Error() != want {
-				t.Errorf("err = %q, want %q", err, want)
-			}
-		})
-	}
-}
-
 func TestRepositoriesRejectsMalformedJSONWithoutRetrying(t *testing.T) {
+	project := testOwner + "/project"
 	cases := []struct {
 		is     func(error) bool
 		name   string
@@ -1285,14 +1305,15 @@ func TestRepositoriesRejectsMalformedJSONWithoutRetrying(t *testing.T) {
 		body   string
 		prefix string
 	}{
-		{isSyntaxError, "owner lookup", usersPath, "this is not json", "decoding the response to looking up " + testOwner},
-		{isSyntaxError, "token account lookup", tokenAccountPath, `{"login":`, "decoding the response to looking up the token's account"},
-		{isTypeError, "listing page", userReposPath, `{}`, "decoding repositories of " + testOwner},
-		{isSyntaxError, "root tree", projectRootPath, "{", "decoding the response to reading the tree main of " + testOwner + "/project"},
+		{isSyntaxError, "root tree", projectRootPath, "{", "decoding the response to reading the tree main of " + project},
 		{
 			isTypeError, "subtree", projectDotGitHubPath, `{"tree":"x"}`,
-			"decoding the response to reading the tree " + dotGitHubSHA + " of " + testOwner + "/project",
+			"decoding the response to reading the tree " + dotGitHubSHA + " of " + project,
 		},
+		{isTypeError, "rules", rulesPathOf("project"), `{}`, "decoding the rules of main in " + project},
+		{isSyntaxError, "git ref", refPathOf("project"), "<html>", "decoding the response to reading the head of main in " + project},
+		{isTypeError, "runs", runsPathOf("project"), `{"workflow_runs":{}}`, "decoding workflow runs of " + project},
+		{isSyntaxError, "jobs", jobsPathOf("project", 1), `{"jobs":`, "decoding the jobs of run 1 of " + project},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

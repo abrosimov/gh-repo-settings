@@ -1,0 +1,67 @@
+name: blocked-pipelines
+
+# Pipelines of both owners that are blocked rather than red, in the run's
+# summary; a run that finds any fails, and GitHub mails the failure.
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blocked-pipelines
+  cancel-in-progress: true
+
+jobs:
+  report:
+    name: report (${{ matrix.owner }})
+    runs-on: ubuntu-26.04
+    # The read-only tokens of the plan environment.
+    environment: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        owner: [abrosimov, abrosimov-tech]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      # The token is chosen in the shell, as in ci.yml. Built rather than run
+      # with go run, which turns exit 2 (a read error) into 1 (found some).
+      - name: Report
+        env:
+          TOKEN_ABROSIMOV: ${{ secrets.GH_TOKEN_ABROSIMOV }}
+          TOKEN_ABROSIMOV_TECH: ${{ secrets.GH_TOKEN_ABROSIMOV_TECH }}
+          OWNER: ${{ matrix.owner }}
+        run: |
+          case "$OWNER" in
+            abrosimov) GITHUB_TOKEN="$TOKEN_ABROSIMOV" ;;
+            abrosimov-tech) GITHUB_TOKEN="$TOKEN_ABROSIMOV_TECH" ;;
+          esac
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::No token for $OWNER in the plan environment"
+            exit 1
+          fi
+          export GITHUB_TOKEN
+          go build -o "$RUNNER_TEMP/blocked-pipelines" ./cmd/blocked-pipelines
+          status=0
+          "$RUNNER_TEMP/blocked-pipelines" --owner "$OWNER" > "$RUNNER_TEMP/report.md" || status=$?
+          {
+            echo "## Blocked pipelines: $OWNER"
+            if [ "$status" -gt 1 ]; then
+              echo "The report could not be produced: see this step's log."
+            else
+              cat "$RUNNER_TEMP/report.md"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/report.md"
+          exit "$status"

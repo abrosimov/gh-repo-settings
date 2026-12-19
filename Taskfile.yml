@@ -62,6 +62,16 @@ tasks:
       - go build -o bin/repo-conformance ./cmd/repo-conformance
       - bin/repo-conformance {{.CLI_ARGS}}
 
+  blocked:
+    desc: "Report pipelines that are blocked rather than red in every repository of one owner (OWNER=abrosimov|abrosimov-tech)"
+    env:
+      GITHUB_TOKEN:
+        sh: printf '%s' "${GITHUB_TOKEN:-$(gh auth token)}"
+    cmds:
+      # Built rather than run with go run, which turns exit 2 into 1.
+      - go build -o bin/blocked-pipelines ./cmd/blocked-pipelines
+      - bin/blocked-pipelines --owner {{.OWNER}} {{.CLI_ARGS}}
+
   validate:
     desc: Validate every stack without touching the state
     cmds:

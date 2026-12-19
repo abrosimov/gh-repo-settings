@@ -150,17 +150,25 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The licence and community health files are repository content, which
-      # OpenTofu does not manage. Runs after a failed plan too, so both show.
+      # Repository content OpenTofu does not manage: the licence, community
+      # health files and a workflow reporting the gate in abrosimov, the gate
+      # alone in the organisation. Runs after a failed plan too.
       - name: Check repository conformance
-        if: ${{ !cancelled() && matrix.stack == 'abrosimov' }}
+        if: ${{ !cancelled() }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN_ABROSIMOV }}
+          TOKEN_ABROSIMOV: ${{ secrets.GH_TOKEN_ABROSIMOV }}
+          TOKEN_ABROSIMOV_TECH: ${{ secrets.GH_TOKEN_ABROSIMOV_TECH }}
+          OWNER: ${{ matrix.stack }}
         # Built rather than run with go run, which turns every non-zero exit
         # into 1 and so hides whether the check found drift or failed to read.
         run: |
+          case "$OWNER" in
+            abrosimov) GITHUB_TOKEN="$TOKEN_ABROSIMOV"; scope="" ;;
+            abrosimov-tech) GITHUB_TOKEN="$TOKEN_ABROSIMOV_TECH"; scope="--only-gate" ;;
+          esac
+          export GITHUB_TOKEN
           go build -o "$RUNNER_TEMP/repo-conformance" ./cmd/repo-conformance
-          "$RUNNER_TEMP/repo-conformance" --owner abrosimov
+          "$RUNNER_TEMP/repo-conformance" --owner "$OWNER" ${scope:+"$scope"}
 
   # Scans the commits this change adds for secrets.
   gitleaks:
@@ -170,8 +178,8 @@ jobs:
     uses: abrosimov/.github/.github/workflows/gitleaks.yml@d00fc2911ea866abe9d2073283bfc60f4af4d624 # master
 
   # The one check the baseline ruleset requires, in this repository and in
-  # every other one declared ci_gated: it stands for all the jobs above. A job
-  # skipped on purpose (plan on a push) does not fail it.
+  # every other one: it stands for all the jobs above. A job skipped on
+  # purpose (plan on a push) does not fail it.
   required:
     name: required
     if: always()

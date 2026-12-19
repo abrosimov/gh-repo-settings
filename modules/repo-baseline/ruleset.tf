@@ -52,13 +52,6 @@ resource "github_repository_ruleset" "baseline" {
     }
   }
 
-  lifecycle {
-    precondition {
-      condition     = !(local.is_ci_gate && !local.actions_enabled)
-      error_message = "Repository ${var.name} is declared ci_gated but has GitHub Actions off: the required check would never report and every merge would block. Change one of the two in its entry."
-    }
-  }
-
   rules {
     deletion            = true
     non_fast_forward    = true
@@ -71,25 +64,23 @@ resource "github_repository_ruleset" "baseline" {
       allowed_merge_methods           = ["merge"]
     }
 
-    dynamic "required_status_checks" {
-      for_each = local.is_ci_gate ? [1] : []
+    # Every repository is gated. cmd/repo-conformance stops the plan when no
+    # workflow reports these checks, which would block every merge.
+    required_status_checks {
+      dynamic "required_check" {
+        for_each = var.required_checks
 
-      content {
-        dynamic "required_check" {
-          for_each = var.required_checks
-
-          content {
-            context        = required_check.value
-            integration_id = local.github_actions_integration_id
-          }
+        content {
+          context        = required_check.value
+          integration_id = local.github_actions_integration_id
         }
-
-        # Off: with it on, every merge leaves each other open pull request
-        # behind and re-runs its CI. The trade-off is that two pull requests
-        # green on their own can break the branch together; CI on push to
-        # the default branch is what catches that.
-        strict_required_status_checks_policy = false
       }
+
+      # Off: with it on, every merge leaves each other open pull request
+      # behind and re-runs its CI. The trade-off is that two pull requests
+      # green on their own can break the branch together; CI on push to
+      # the default branch is what catches that.
+      strict_required_status_checks_policy = false
     }
   }
 }

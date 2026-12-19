@@ -78,8 +78,8 @@ locals {
     }
     "go-kdl2" = {}
     "grpcApp" = {}
-    # Written to only by goreleaser in the repositories whose casks it holds,
-    # so its CI only lints its workflows.
+    # Written to only by goreleaser in the repositories whose casks it holds;
+    # its CI runs brew test-bot on what they publish.
     "homebrew-tap" = {
       visibility  = "public"
       description = "Homebrew tap for abrosimov's command-line tools"

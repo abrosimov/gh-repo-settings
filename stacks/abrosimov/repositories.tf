@@ -28,8 +28,8 @@ locals {
   # visibility, description, topics, is_template and template apply at
   # creation only; afterwards they are presentation and stay with GitHub.
   # GitHub Actions and the CI gate are no entry's choice: every repository
-  # has both. Renovate is no entry's choice either: it covers a repository
-  # exactly when it is public.
+  # has both. Renovate covers every public repository, and a private one only
+  # when its entry declares renovate_private.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
@@ -41,6 +41,7 @@ locals {
   #     actions_push_bypass = true  # optional: its workflows push to the default branch past every rule
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
   #     owner_push_bypass = true    # optional: the owner pushes to the default branch past every rule
+  #     renovate_private = true     # optional: Renovate covers it although it is private
   #   }
   declared_repositories = {
     # GitHub reads default community health files only from a public .github.
@@ -77,8 +78,8 @@ locals {
     }
     "go-kdl2" = {}
     "grpcApp" = {}
-    # Written to only by goreleaser in the repositories whose casks it holds,
-    # so its CI only lints its workflows.
+    # Written to only by goreleaser in the repositories whose casks it holds;
+    # its CI runs brew test-bot on what they publish.
     "homebrew-tap" = {
       visibility  = "public"
       description = "Homebrew tap for abrosimov's command-line tools"
@@ -124,7 +125,8 @@ locals {
     # required-tofu reports from its own workflow, for the OpenTofu
     # configuration under tofu/, outside required.
     "setup_lab" = {
-      required_checks = ["required", "required-tofu"]
+      required_checks  = ["required", "required-tofu"]
+      renovate_private = true
     }
     "tamias"                    = {}
     "vddl"                      = {}
@@ -165,6 +167,7 @@ locals {
         actions_push_bypass = try(repo.actions_push_bypass, false)
         # Off unless a tool on the owner's machine pushes to it unattended.
         owner_push_bypass = try(repo.owner_push_bypass, false)
+        renovate_private  = try(repo.renovate_private, false)
       },
     )
   }
@@ -189,7 +192,7 @@ resource "terraform_data" "inventory" {
     # with Renovate on would silently stay off.
     precondition {
       condition     = alltrue([for name, repo in local.declared_repositories : try(repo.renovate_enabled, null) == null])
-      error_message = "Entries declaring renovate_enabled: ${join(", ", sort([for name, repo in local.declared_repositories : name if try(repo.renovate_enabled, null) != null]))}. Renovate covers a repository exactly when it is public, and a private one cannot be switched on: remove renovate_enabled from these entries."
+      error_message = "Entries declaring renovate_enabled: ${join(", ", sort([for name, repo in local.declared_repositories : name if try(repo.renovate_enabled, null) != null]))}. Renovate covers every public repository; a private one declares renovate_private = true instead."
     }
   }
 }
@@ -209,6 +212,7 @@ module "repo" {
   required_checks      = each.value.required_checks
   actions_push_bypass  = each.value.actions_push_bypass
   owner_push_bypass    = each.value.owner_push_bypass
+  renovate_private     = each.value.renovate_private
   sha_pinning_required = local.enforce_sha_pinning
 }
 

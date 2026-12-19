@@ -67,7 +67,9 @@ func Render(stage fleetpolicy.Stage, profile, runner string) (*Workflow, error) 
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := template.New("baseline.yml.tmpl").Option("missingkey=error").Parse(workflowTemplate)
+	// A GitHub expression ${{ … }} opens with the template's own delimiter; this emits its {{ literally.
+	source := strings.ReplaceAll(workflowTemplate, "${{", `${{"{{"}}`)
+	tmpl, err := template.New("baseline.yml.tmpl").Option("missingkey=error").Parse(source)
 	if err != nil {
 		return nil, fmt.Errorf("parsing fleet/baseline.yml.tmpl: %w", err)
 	}

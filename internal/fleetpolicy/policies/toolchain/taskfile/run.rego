@@ -74,7 +74,7 @@ violation contains v if {
 	some s in checked_steps
 	local := trim_prefix(s.step.uses, "./")
 	local != s.step.uses
-	not startswith(local, ".github/")
+	outside_dot_github(local)
 	v := {
 		"rule": "task-run",
 		"file": s.file,
@@ -82,6 +82,11 @@ violation contains v if {
 		"message": sprintf("a step of %s uses the local action %s outside .github, whose run steps the policy does not read: move it under .github", [s.owner, s.step.uses]),
 	}
 }
+
+outside_dot_github(path) if not startswith(path, ".github/")
+
+# A parent segment can climb back out of .github after the prefix.
+outside_dot_github(path) if ".." in split(path, "/")
 
 # A block scalar ends in a line break; that alone does not make a second line.
 command(step) := trim_right(step.run.value, "\n")

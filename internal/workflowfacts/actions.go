@@ -24,12 +24,13 @@ type actionMetadata struct {
 	} `yaml:"runs"`
 }
 
+// Value-typed: yaml v4 cannot decode a scalar into a *yaml.Node field. An absent key leaves its node zero.
 type actionStep struct {
-	Run             *yaml.Node `yaml:"run"`
-	Shell           *yaml.Node `yaml:"shell"`
-	ContinueOnError *yaml.Node `yaml:"continue-on-error"`
-	Env             *yaml.Node `yaml:"env"`
-	Uses            *yaml.Node `yaml:"uses"`
+	Run             yaml.Node `yaml:"run"`
+	Shell           yaml.Node `yaml:"shell"`
+	ContinueOnError yaml.Node `yaml:"continue-on-error"`
+	Env             yaml.Node `yaml:"env"`
+	Uses            yaml.Node `yaml:"uses"`
 }
 
 func normaliseAction(file string, content []byte) (*Action, error) {
@@ -48,14 +49,12 @@ func normaliseAction(file string, content []byte) (*Action, error) {
 			return nil, fmt.Errorf("parsing step %d of %s: %w", i+1, file, err)
 		}
 		step := Step{
-			Run:             nodeValue(parsed.Run),
-			Shell:           nodeValue(parsed.Shell),
-			ContinueOnError: nodeValue(parsed.ContinueOnError),
-			Env:             nodeEnv(parsed.Env),
+			Run:             nodeValue(&parsed.Run),
+			Shell:           nodeValue(&parsed.Shell),
+			ContinueOnError: nodeValue(&parsed.ContinueOnError),
+			Env:             nodeEnv(&parsed.Env),
+			Uses:            parsed.Uses.Value,
 			Line:            node.Line,
-		}
-		if parsed.Uses != nil {
-			step.Uses = parsed.Uses.Value
 		}
 		action.Steps = append(action.Steps, step)
 	}
@@ -63,7 +62,7 @@ func normaliseAction(file string, content []byte) (*Action, error) {
 }
 
 func nodeValue(n *yaml.Node) *Value {
-	if n == nil {
+	if n.IsZero() {
 		return nil
 	}
 	return &Value{Value: n.Value, Line: n.Line}
@@ -71,7 +70,7 @@ func nodeValue(n *yaml.Node) *Value {
 
 // nodeEnv reads an env: mapping, or a scalar standing for the whole block, as actionlint does for workflows.
 func nodeEnv(n *yaml.Node) *Env {
-	if n == nil {
+	if n.IsZero() {
 		return nil
 	}
 	if n.Kind != yaml.MappingNode {

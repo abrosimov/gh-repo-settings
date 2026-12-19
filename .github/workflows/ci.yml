@@ -165,6 +165,7 @@ jobs:
           TOKEN_ABROSIMOV: ${{ secrets.GH_TOKEN_ABROSIMOV }}
           TOKEN_ABROSIMOV_TECH: ${{ secrets.GH_TOKEN_ABROSIMOV_TECH }}
           OWNER: ${{ matrix.stack }}
+          EVENT: ${{ github.event_name }}
         # Built rather than run with go run, which turns every non-zero exit
         # into 1 and so hides whether the check found drift or failed to read.
         run: |
@@ -176,6 +177,12 @@ jobs:
           policy=()
           if [ -s "$RUNNER_TEMP/ci-policy.json" ]; then
             policy=(--ci-policy "$RUNNER_TEMP/ci-policy.json")
+            # A pull request here may change a repository's rendering, which
+            # only the sync after its apply carries over; drift that survives
+            # the sync fails the daily run instead.
+            if [ "$EVENT" = pull_request ]; then
+              policy+=(--report-baseline-drift)
+            fi
           else
             echo "::warning::No plan to read the CI policy from; the workflow rules are not checked"
           fi

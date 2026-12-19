@@ -13,6 +13,7 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
 | CI gate | on every repository, without exception: the check `required` from GitHub Actions must pass (`required_checks` adds others a repository reports from a workflow of their own); not required to be up to date with the base. The plan stops while a repository's default branch carries no run of these checks (see [Gating every repository on CI](#gating-every-repository-on-ci)) |
 | Actions | on everywhere, with no switch, since every repository is gated on its CI; all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
+| Fleet CI policy | per repository, by stage: the managed workflow `baseline.yml` (gitleaks, actionlint, zizmor, the workflow rules), its check `baseline` from the gated stage on, and the workflow rules checked on every plan (see [Fleet CI policy](#fleet-ci-policy)) |
 | Security | Dependabot alerts on (Renovate reads them), Dependabot security pull requests off (Renovate raises them); secret scanning and push protection on public repositories |
 | Renovate | on for every public repository and off for every other: the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which the baseline adds to a public repository and removes from any other. There is no switch, and an entry declaring `renovate_enabled` stops the plan |
 
@@ -34,6 +35,11 @@ GitHub gains or loses Renovate on the next apply. Every other topic stays with G
 - `cmd/tofu-sshagent-key` — the key provider OpenTofu runs to encrypt and decrypt state.
 - `cmd/repo-conformance` — the check of each repository's licence, community health files and gate.
 - `cmd/blocked-pipelines` — the report of pipelines that are blocked rather than red.
+- `fleet/` — the template of the managed `baseline.yml`, the image it runs and that image's
+  Dockerfile; `cmd/fleet-baseline` is the command inside the image, `cmd/workflow-sync` keeps every
+  repository's copy of the workflow up to date.
+- `internal/workflowfacts`, `internal/fleetpolicy` — workflows read into facts, and the workflow
+  rules in Rego that judge them.
 - `encryption/recipients.json` — the state key wrapped once per enrolled SSH key. Public by design.
 - `stacks/abrosimov/delivery.tf` — this repository's CI/CD environments and the state branch rule.
 - branch `tofu-state` — the encrypted state files.
@@ -128,7 +134,9 @@ CI does the work; a laptop plans freely and applies only in an emergency (see
 1. Open a pull request. The `plan` job plans both stacks with read-only tokens and puts each plan
    in the run's summary; a failed plan fails `required`.
 2. Merge it. The `apply` job applies both stacks with write tokens and commits the state to the
-   `tofu-state` branch.
+   `tofu-state` branch. The `sync` job then brings the managed workflow of every repository the
+   [fleet CI policy](#fleet-ci-policy) reaches up to date, and `publish` pushes the image that
+   workflow runs.
 
 Secrets live in two environments of this repository and are set with `gh secret set --env`:
 
@@ -137,6 +145,7 @@ Secrets live in two environments of this repository and are set with `gh secret 
 | `CI_SSH_KEY` | the CI ed25519 private key, enrolled as a state-key recipient | same |
 | `GH_TOKEN_ABROSIMOV` | fine-grained token for `abrosimov`, read-only, including Actions and Pull requests | same owner, read and write |
 | `GH_TOKEN_ABROSIMOV_TECH` | fine-grained token for `abrosimov-tech`, read-only, including Actions and Pull requests | same owner, read and write |
+| `FLEET_SYNC_CLIENT_ID`, `FLEET_SYNC_PRIVATE_KEY` | — | the client id and a private key of the `fleet-sync` GitHub App, installed on both owners with Contents, Pull requests and Workflows read and write; needed once any repository is past the off stage |
 
 `apply` is reachable from `master` only; `plan` runs for pull requests from this repository, never
 from forks. The environments themselves are managed in `stacks/abrosimov/delivery.tf`; their secret
@@ -227,6 +236,79 @@ the head of a repository's default branch, or failing that the head of its last 
 request, carries no run of every check the repository requires, and names the repository and the
 missing check. A new repository from `repo-template` reports `required` from its first commit, and
 its CI can be started by hand on `master` to give the head a run again.
+
+## Fleet CI policy
+
+Every repository owns its own CI workflow and job graph. What every repository's CI must share is
+owned here instead: a managed workflow, `.github/workflows/baseline.yml`, rendered for each
+repository from `fleet/baseline.yml.tmpl`, and a set of workflow rules checked against all of the
+repository's workflows.
+
+### The baseline workflow
+
+It runs on every pull request and on every push to `master`, in jobs that each run one subcommand
+of `fleet-baseline` from the image `fleet/baseline-image` names by digest:
+
+| Job | Does |
+|---|---|
+| `gitleaks` | scans the commits the change adds for secrets |
+| `actionlint` | lints every workflow, with the repository's runner label known |
+| `zizmor` | audits every workflow with the auditor persona, no severity or confidence threshold, and the online audits on |
+| `policy` | checks the workflow rules below at the repository's stage |
+| `baseline` | the check the ruleset requires from the gated stage on; fails unless every job above succeeded |
+
+The workflow has no `run:` step and no repository-specific line other than the runner label, the
+stage and the profile. Its copy in a repository is not edited there: `workflow-sync` replaces it,
+and the plan reports it as drift until then.
+
+A new image is published from `master` with the tag `master`; Renovate moves `fleet/baseline-image`
+to its digest, and the next sync carries it to every repository. The package
+`ghcr.io/abrosimov/fleet-baseline` must be public, so that private repositories pull it without a
+token.
+
+### Stages
+
+Each entry of `declared_repositories` may set `ci_stage`, `ci_profile` and `ci_runner`; the
+defaults are in `ci_policy.tf` of the stack.
+
+| Stage | Managed workflow synced | `baseline` required | Rules for every toolchain | Rules of the profile |
+|---|---|---|---|---|
+| `off` | no | no | no | no |
+| `synced` | yes | no | reported | no |
+| `gated` | yes | yes | fail the plan | reported |
+| `strict` | yes | yes | fail the plan | fail the plan |
+
+A repository moves from `synced` to `gated` only after the pull request adding `baseline.yml` has
+merged: an open pull request without the file never reports the check. Every plan lists the
+repositories below `strict`, so a partial rollout stays in view.
+
+### Workflow rules
+
+For every toolchain:
+
+| Rule | Holds when |
+|---|---|
+| `shell` | no `shell` in any `defaults.run` or step |
+| `continue-on-error` | no `continue-on-error` on any job or step |
+| `write-permissions` | no `write-all`, no write scope at workflow level, and a job-level write scope only where `internal/fleetpolicy/policies/allowlist.json` names the repository, workflow, job and scope |
+| `forbidden-trigger` | no `pull_request_target` and no `workflow_run` |
+| `required-triggers` | the workflow with the job `required` runs on every pull request and on push to the default branch, with no `paths` or `paths-ignore` filter |
+| `yaml-anchors` | no YAML anchor or alias in any workflow |
+| `zizmor-suppression` | no zizmor configuration and no `zizmor: ignore` comment in the repository: findings are fixed, not silenced |
+| `actionlint` | actionlint finds nothing |
+| `baseline-drift` | `baseline.yml` equals its rendering; checked by the plan only |
+
+Profile `taskfile`, the only one so far:
+
+| Rule | Holds when |
+|---|---|
+| `task-run` | every `run:` is one line, `task [--dir <dir>] <target> [NAME=value …]`, with no `${{ }}`: values reach the task through `env:` |
+| `taskfile` | a Taskfile is at the repository root |
+| `setup-task` | every job with a `run:` step installs Task with `abrosimov/.github/.github/actions/setup-task` pinned to a commit before its first one |
+
+The plan checks the rules on the head of each repository's default branch, with the stages this
+change declares; the baseline workflow checks them on every pull request. The plan reads each
+repository's workflows with the token it already has (Contents read).
 
 ## State encryption
 

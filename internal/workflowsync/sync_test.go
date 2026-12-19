@@ -155,6 +155,9 @@ func (f *fakeGitHub) route(r *logged) (status int, answer any) {
 		default:
 		}
 	case http.MethodPatch:
+		if number, ok := strings.CutPrefix(r.path, repoPrefix+"/pulls/"); ok {
+			return f.closePull(number, r.body)
+		}
 		if branch, ok := strings.CutPrefix(r.path, repoPrefix+"/git/refs/heads/"); ok {
 			return f.moveRef(branch, r.body)
 		}
@@ -320,6 +323,22 @@ func (f *fakeGitHub) listPulls(query string) []map[string]any {
 	return listed
 }
 
+func (f *fakeGitHub) closePull(number, body string) (status int, answer any) {
+	var request struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal([]byte(body), &request); err != nil || request.State != "closed" {
+		return http.StatusUnprocessableEntity, message("Validation Failed")
+	}
+	for _, p := range f.pulls {
+		if strconv.Itoa(p.number) == number {
+			p.closed = true
+			return http.StatusOK, pullJSON(p)
+		}
+	}
+	return http.StatusNotFound, message("Not Found")
+}
+
 func (f *fakeGitHub) createPull(body string) (status int, answer any) {
 	var request github.NewPull
 	if err := json.Unmarshal([]byte(body), &request); err != nil {
@@ -478,6 +497,8 @@ func describe(r *logged) string {
 		}
 		_ = json.Unmarshal([]byte(r.body), &request)
 		return "POST /git/refs " + request.Ref + "@" + request.SHA
+	case r.method == http.MethodPatch && strings.HasPrefix(path, "/pulls/"):
+		return "PATCH " + path + " " + r.body
 	case r.method == http.MethodPatch:
 		var request struct {
 			SHA   string `json:"sha"`
@@ -1318,5 +1339,232 @@ func TestSyncDoesNotMutateTheEntry(t *testing.T) {
 		slices.Equal(entry.Baseline.Content, content) && entry.Baseline.SHA256 == before.Baseline.SHA256
 	if !unchanged {
 		t.Errorf("entry = %+v, want it unchanged", entry)
+	}
+}
+
+// inSyncWithOpenSyncPulls leaves the default branch carrying the rendering and the sync branch behind
+// open pull requests with the given numbers.
+func (x *fixture) inSyncWithOpenSyncPulls(numbers ...int) {
+	x.fake.setBaselineAtHead(rendering)
+	x.fake.branches[syncBranch] = initialHead
+	for _, number := range numbers {
+		x.fake.pulls = append(x.fake.pulls, &pullState{number: number, head: syncBranch, base: "main", autoMerge: "merge"})
+	}
+}
+
+func closeWrite(number int) string {
+	return "PATCH /pulls/" + strconv.Itoa(number) + ` {"state":"closed"}`
+}
+
+func TestSyncOfARepositoryInSyncClosesTheStaleSyncPullRequestAndDeletesItsBranch(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+
+	report := x.sync(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeInSync)
+	wantDetail := "closed stale pull request #7 " + pullURL(7) + "; deleted " + syncBranch
+	if report.Detail != wantDetail || report.String() != testOwner+"/"+testRepo+": in sync: "+wantDetail {
+		t.Errorf("report = %q with detail %q, want the in-sync line naming the pull request and the branch", report.String(), report.Detail)
+	}
+	if got, want := x.fake.writes(), []string{closeWrite(7), "DELETE /git/refs/heads/" + syncBranch}; !slices.Equal(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+	if !x.fake.pulls[0].closed {
+		t.Error("pull request #7 is still open")
+	}
+	if _, exists := x.fake.branches[syncBranch]; exists {
+		t.Errorf("branches = %v, want %s deleted", x.fake.branches, syncBranch)
+	}
+}
+
+func TestSyncOfARepositoryInSyncThatWasCleanedUpMakesNoWriteTheSecondTime(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+	first := x.sync(t)
+	requireOutcome(t, &first, workflowsync.OutcomeInSync)
+	x.fake.resetLog()
+
+	report := x.sync(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeInSync)
+	if report.Detail != "" {
+		t.Errorf("Detail = %q, want a bare in-sync line once the pull request is closed", report.Detail)
+	}
+	requireNoWrites(t, x.fake)
+}
+
+func TestSyncOfARepositoryInSyncClosesEveryOpenSyncPullRequestAndDeletesTheBranchOnce(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7, 9)
+
+	report := x.sync(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeInSync)
+	wantDetail := "closed stale pull request #7 " + pullURL(7) + "; closed stale pull request #9 " + pullURL(9) + "; deleted " + syncBranch
+	if report.Detail != wantDetail {
+		t.Errorf("Detail = %q, want %q", report.Detail, wantDetail)
+	}
+	if got, want := x.fake.writes(), []string{closeWrite(7), closeWrite(9), "DELETE /git/refs/heads/" + syncBranch}; !slices.Equal(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+}
+
+func TestSyncOfARepositoryInSyncWithNoOpenSyncPullRequestWritesNothing(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(x *fixture)
+	}{
+		{"no pull request at all", func(x *fixture) { x.fake.setBaselineAtHead(rendering) }},
+		{"a leftover sync branch and no pull request", func(x *fixture) {
+			x.fake.setBaselineAtHead(rendering)
+			x.fake.branches[syncBranch] = initialHead
+		}},
+		{"only a closed sync pull request", func(x *fixture) {
+			x.inSyncWithOpenSyncPulls()
+			x.fake.pulls = []*pullState{{number: 7, head: syncBranch, base: "main", closed: true}}
+		}},
+		{"open pull requests from other branches and into other bases", func(x *fixture) {
+			x.inSyncWithOpenSyncPulls()
+			x.fake.pulls = []*pullState{
+				{number: 3, head: "feature", base: "main"},
+				{number: 4, head: syncBranch, base: "release"},
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x := newFixture(t)
+			tt.setup(x)
+			closedBefore := map[int]bool{}
+			for _, p := range x.fake.pulls {
+				closedBefore[p.number] = p.closed
+			}
+
+			report := x.sync(t)
+
+			requireOutcome(t, &report, workflowsync.OutcomeInSync)
+			if report.String() != testOwner+"/"+testRepo+": in sync" {
+				t.Errorf("report = %q, want a bare in-sync line", report.String())
+			}
+			requireNoWrites(t, x.fake)
+			for _, p := range x.fake.pulls {
+				if p.closed != closedBefore[p.number] {
+					t.Errorf("pull request #%d closed = %t, want it left as it was", p.number, p.closed)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncOfARepositoryInSyncFailsNamingThePermissionAMissingOneRefusesAt(t *testing.T) {
+	tests := []struct {
+		name          string
+		method        string
+		path          string
+		want          string
+		wantWrites    []string
+		branchStays   bool
+		pullStaysOpen bool
+	}{
+		{"listing the pull requests", http.MethodGet, repoPrefix + "/pulls", "(Pull requests: read)", nil, true, true},
+		{"closing the pull request", http.MethodPatch, repoPrefix + "/pulls/7", "(Pull requests: write)", []string{closeWrite(7)}, true, true},
+		{
+			"deleting the branch", http.MethodDelete, repoPrefix + "/git/refs/heads/" + syncBranch, "(Contents: write)",
+			[]string{closeWrite(7), "DELETE /git/refs/heads/" + syncBranch}, true, false,
+		},
+	}
+	for _, tt := range tests {
+		for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+			t.Run(tt.name+" "+strconv.Itoa(status), func(t *testing.T) {
+				x := newFixture(t)
+				x.inSyncWithOpenSyncPulls(7)
+				x.fake.hook = func(_ *fakeGitHub, r *logged, _ int) (int, string, bool) {
+					if r.method == tt.method && r.path == tt.path {
+						return status, `{"message":"Resource not accessible by personal access token"}`, true
+					}
+					return 0, "", false
+				}
+
+				report := x.sync(t)
+
+				requireOutcome(t, &report, workflowsync.OutcomeFailed)
+				if !errors.Is(report.Err, github.ErrPermission) || !strings.Contains(report.Err.Error(), tt.want) {
+					t.Errorf("Err = %v, want ErrPermission naming %s", report.Err, tt.want)
+				}
+				if got := x.fake.writes(); !slices.Equal(got, tt.wantWrites) {
+					t.Errorf("writes = %v, want %v", got, tt.wantWrites)
+				}
+				if _, exists := x.fake.branches[syncBranch]; exists != tt.branchStays {
+					t.Errorf("sync branch exists = %t, want %t", exists, tt.branchStays)
+				}
+				if x.fake.pulls[0].closed == tt.pullStaysOpen {
+					t.Errorf("pull request #7 closed = %t, want %t", x.fake.pulls[0].closed, !tt.pullStaysOpen)
+				}
+			})
+		}
+	}
+}
+
+func TestSyncOfARepositoryInSyncStopsAtTheFirstPullRequestItCannotCloseAndKeepsTheBranch(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7, 9, 11)
+	x.fake.hook = func(_ *fakeGitHub, r *logged, _ int) (int, string, bool) {
+		if r.method == http.MethodPatch && r.path == repoPrefix+"/pulls/9" {
+			return http.StatusUnprocessableEntity, `{"message":"Validation Failed"}`, true
+		}
+		return 0, "", false
+	}
+
+	report := x.sync(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeFailed)
+	if !errors.Is(report.Err, github.ErrStatus) || github.StatusOf(report.Err) != http.StatusUnprocessableEntity {
+		t.Errorf("Err = %v, want the 422 status error", report.Err)
+	}
+	if !strings.Contains(report.Err.Error(), "closing pull request #9 of "+testOwner+"/"+testRepo) {
+		t.Errorf("Err = %q, want it to name the pull request that could not be closed", report.Err)
+	}
+	if got, want := x.fake.writes(), []string{closeWrite(7), closeWrite(9)}; !slices.Equal(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+	if _, exists := x.fake.branches[syncBranch]; !exists {
+		t.Error("the sync branch was deleted although a pull request from it is still open")
+	}
+}
+
+func TestSyncOfARepositoryInSyncRetriesAGatewayFailureWhenClosingWithTheSameBody(t *testing.T) {
+	x := newFixture(t)
+	x.inSyncWithOpenSyncPulls(7)
+	x.fake.hook = func(_ *fakeGitHub, r *logged, attempt int) (int, string, bool) {
+		if r.method == http.MethodPatch && r.path == repoPrefix+"/pulls/7" && attempt == 1 {
+			return http.StatusBadGateway, "bad gateway", true
+		}
+		return 0, "", false
+	}
+
+	report := x.sync(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeInSync)
+	if got, want := x.fake.writes(), []string{closeWrite(7), closeWrite(7), "DELETE /git/refs/heads/" + syncBranch}; !slices.Equal(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+}
+
+func TestSyncOfARepositoryOutOfSyncLeavesTheOpenSyncPullRequestToTheProposal(t *testing.T) {
+	x := newFixture(t)
+	x.fake.branches[syncBranch] = initialHead
+	x.fake.pulls = []*pullState{{number: 7, head: syncBranch, base: "main", autoMerge: "merge"}}
+
+	report := x.sync(t)
+
+	requireOutcome(t, &report, workflowsync.OutcomeProposed)
+	if x.fake.pulls[0].closed {
+		t.Error("the open pull request was closed although the repository is not in sync")
+	}
+	for _, write := range x.fake.writes() {
+		if strings.HasPrefix(write, "PATCH /pulls/") {
+			t.Errorf("write %q, want no pull request closed while the repository differs from the rendering", write)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -208,8 +209,11 @@ func TestReadWorkflowsOfAnEmptyWorkflowsDirectoryHasNoWorkflows(t *testing.T) {
 
 	snapshot, _, err := readWorkflows(t, routes)
 
-	if err != nil || snapshot.Workflows == nil || len(snapshot.Workflows) != 0 {
-		t.Errorf("ReadWorkflows = %+v, %v; want an empty list of workflows", snapshot, err)
+	if err != nil {
+		t.Fatalf("ReadWorkflows: %v", err)
+	}
+	if snapshot.Workflows == nil || len(snapshot.Workflows) != 0 {
+		t.Errorf("ReadWorkflows = %+v; want an empty list of workflows", snapshot)
 	}
 	if want := 7; len(snapshot.Files) != want {
 		t.Errorf("Files = %v, want the %d entries of the root and .github", snapshot.Files, want)
@@ -392,6 +396,230 @@ func TestReadWorkflowsGivesUpAfterThreeAttemptsAndNamesTheFailedRequest(t *testi
 	if got := fake.Count(blobPathOf("sha-b.yml")); got != 3 {
 		t.Errorf("the blob was requested %d times, want 3", got)
 	}
+}
+
+const (
+	actionsSHA     = "sha-actions"
+	actionASHA     = "sha-action-a"
+	subWorkflowSHA = "sha-sub-workflows"
+)
+
+// nestedRoutes serves a .github holding dependabot.yml, a submodule, non-YAML blobs, an actions tree
+// with one action, and a workflows tree with a workflow and a subdirectory.
+func nestedRoutes() map[string]handler {
+	yaml := func(content string) handler { return respondJSON(blobAnswer([]byte(content))) }
+	return map[string]handler{
+		refPathOf(projectName): headRoute(),
+		treeAt(projectName, headSHA): respondJSON(treeJSON(
+			blobEntry("README.md"), treeEntry(".github", dotGitHubSHA))),
+		treeAt(projectName, dotGitHubSHA): respondJSON(treeJSON(
+			blobEntry("dependabot.yml"), treeEntry("actions", actionsSHA), blobEntry("labels.json"),
+			commitEntry("vendored"), treeEntry("workflows", workflowsSHA))),
+		treeAt(projectName, actionsSHA): respondJSON(treeJSON(
+			treeEntry("a", actionASHA), commitEntry("submodule"), blobEntry("notes.md"))),
+		treeAt(projectName, actionASHA): respondJSON(treeJSON(blobEntry("action.yml"), blobEntry("README.md"))),
+		treeAt(projectName, workflowsSHA): respondJSON(treeJSON(
+			blobEntry("ci.yml"), blobEntry("notes.txt"), treeEntry("sub", subWorkflowSHA))),
+		treeAt(projectName, subWorkflowSHA): respondJSON(treeJSON(blobEntry("x.yml"), blobEntry("y.txt"))),
+		blobPathOf("sha-ci.yml"):            yaml("name: ci\non: push\n"),
+		blobPathOf("sha-dependabot.yml"):    yaml("version: 2\n"),
+		blobPathOf("sha-action.yml"):        yaml("name: a\nruns:\n  using: node20\n"),
+		blobPathOf("sha-x.yml"):             yaml("# nested\n"),
+	}
+}
+
+func requireFiles(t *testing.T, label string, got, want []github.File) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s = %+v, want %+v", label, got, want)
+	}
+	for i := range want {
+		if got[i].Path != want[i].Path || !bytes.Equal(got[i].Content, want[i].Content) {
+			t.Errorf("%s[%d] = %q %q, want %q %q", label, i, got[i].Path, got[i].Content, want[i].Path, want[i].Content)
+		}
+	}
+}
+
+func TestReadWorkflowsReadsEveryOtherYAMLFileUnderDotGitHubAtAnyDepth(t *testing.T) {
+	snapshot, fake, err := readWorkflows(t, nestedRoutes())
+
+	if err != nil {
+		t.Fatalf("ReadWorkflows: %v", err)
+	}
+	requireFiles(t, "Workflows", snapshot.Workflows, []github.File{
+		{Path: ".github/workflows/ci.yml", Content: []byte("name: ci\non: push\n")},
+	})
+	requireFiles(t, "OtherYAML", snapshot.OtherYAML, []github.File{
+		{Path: ".github/dependabot.yml", Content: []byte("version: 2\n")},
+		{Path: ".github/actions/a/action.yml", Content: []byte("name: a\nruns:\n  using: node20\n")},
+		{Path: ".github/workflows/sub/x.yml", Content: []byte("# nested\n")},
+	})
+	wantFiles := []string{
+		"README.md", ".github",
+		".github/dependabot.yml", ".github/actions", ".github/labels.json", ".github/vendored", ".github/workflows",
+	}
+	if !slices.Equal(snapshot.Files, wantFiles) {
+		t.Errorf("Files = %v, want only the entries of the root and .github: %v", snapshot.Files, wantFiles)
+	}
+	requirePaths(t, fake,
+		refPathOf(projectName), treeAt(projectName, headSHA), treeAt(projectName, dotGitHubSHA), treeAt(projectName, workflowsSHA),
+		blobPathOf("sha-ci.yml"), blobPathOf("sha-dependabot.yml"),
+		treeAt(projectName, actionsSHA), treeAt(projectName, actionASHA), blobPathOf("sha-action.yml"),
+		treeAt(projectName, subWorkflowSHA), blobPathOf("sha-x.yml"))
+	if got := fake.Count(treeAt(projectName, workflowsSHA)); got != 1 {
+		t.Errorf("the workflows tree was requested %d times, want once", got)
+	}
+}
+
+func TestReadWorkflowsTellsADirectoryNamedLikeAFileOrLikeWorkflowsApartFromTheRealOnes(t *testing.T) {
+	const dirSHA, nestedSHA = "sha-dir-yml", "sha-nested-workflows"
+	routes := map[string]handler{
+		refPathOf(projectName):       headRoute(),
+		treeAt(projectName, headSHA): respondJSON(treeJSON(treeEntry(".github", dotGitHubSHA))),
+		treeAt(projectName, dotGitHubSHA): respondJSON(treeJSON(
+			treeEntry("dir.yml", dirSHA), treeEntry("actions", actionsSHA))),
+		treeAt(projectName, dirSHA):     respondJSON(treeJSON(blobEntry("inner.yaml"))),
+		treeAt(projectName, actionsSHA): respondJSON(treeJSON(treeEntry("workflows", nestedSHA))),
+		treeAt(projectName, nestedSHA):  respondJSON(treeJSON(blobEntry("n.yml"))),
+		blobPathOf("sha-inner.yaml"):    respondJSON(blobAnswer([]byte("# inner\n"))),
+		blobPathOf("sha-n.yml"):         respondJSON(blobAnswer([]byte("# n\n"))),
+	}
+
+	snapshot, _, err := readWorkflows(t, routes)
+
+	if err != nil {
+		t.Fatalf("ReadWorkflows: %v", err)
+	}
+	if len(snapshot.Workflows) != 0 {
+		t.Errorf("Workflows = %+v, want none: there is no .github/workflows", snapshot.Workflows)
+	}
+	requireFiles(t, "OtherYAML", snapshot.OtherYAML, []github.File{
+		{Path: ".github/dir.yml/inner.yaml", Content: []byte("# inner\n")},
+		{Path: ".github/actions/workflows/n.yml", Content: []byte("# n\n")},
+	})
+}
+
+func TestReadWorkflowsOtherYAMLIsAnEmptyListWhereverNoYAMLIsFound(t *testing.T) {
+	tests := []struct {
+		name   string
+		routes map[string]handler
+	}{
+		{"workflows and no other YAML", snapshotRoutes()},
+		{"no .github", map[string]handler{
+			refPathOf(projectName):       headRoute(),
+			treeAt(projectName, headSHA): respondJSON(treeJSON(blobEntry("README.md"))),
+		}},
+		{"an empty .github", map[string]handler{
+			refPathOf(projectName):            headRoute(),
+			treeAt(projectName, headSHA):      respondJSON(treeJSON(treeEntry(".github", dotGitHubSHA))),
+			treeAt(projectName, dotGitHubSHA): respondJSON(treeJSON()),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snapshot, _, err := readWorkflows(t, tt.routes)
+
+			if err != nil {
+				t.Fatalf("ReadWorkflows: %v", err)
+			}
+			if snapshot.OtherYAML == nil || len(snapshot.OtherYAML) != 0 {
+				t.Errorf("OtherYAML = %#v, want an empty list", snapshot.OtherYAML)
+			}
+		})
+	}
+}
+
+func TestReadWorkflowsReportsAnUnreadableNestedTreeWhereverItIsRefused(t *testing.T) {
+	for _, tree := range []string{actionsSHA, actionASHA, subWorkflowSHA} {
+		for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+			t.Run(tree+" "+strconv.Itoa(status), func(t *testing.T) {
+				routes := nestedRoutes()
+				routes[treeAt(projectName, tree)] = respond(status, `{"message":"refused"}`)
+
+				snapshot, fake, err := readWorkflows(t, routes)
+
+				if !errors.Is(err, conformance.ErrContentsUnreadable) || snapshot != nil {
+					t.Fatalf("ReadWorkflows = %+v, %v; want ErrContentsUnreadable and no snapshot", snapshot, err)
+				}
+				if !strings.Contains(err.Error(), testOwner+"/"+projectName) || !strings.Contains(err.Error(), "read access to contents") {
+					t.Errorf("err = %q, want it to name the repository and the permission", err)
+				}
+				if got := fake.Count(treeAt(projectName, tree)); got != 1 {
+					t.Errorf("the refused tree was requested %d times, want 1", got)
+				}
+				requireBackoffs(t, fake)
+			})
+		}
+	}
+}
+
+func TestReadWorkflowsDoesNotBlameTheTokenForASpentRateLimitOnANestedTree(t *testing.T) {
+	limits := []struct {
+		name    string
+		status  int
+		headers map[string]string
+	}{
+		{"primary limit", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0"}},
+		{"secondary limit", http.StatusTooManyRequests, map[string]string{"Retry-After": "60"}},
+	}
+	for _, tree := range []string{actionsSHA, actionASHA, subWorkflowSHA} {
+		for _, limit := range limits {
+			t.Run(tree+" "+limit.name, func(t *testing.T) {
+				routes := nestedRoutes()
+				routes[treeAt(projectName, tree)] = respondWithHeaders(limit.status, limit.headers, `{"message":"API rate limit exceeded"}`)
+
+				snapshot, _, err := readWorkflows(t, routes)
+
+				if err == nil || snapshot != nil {
+					t.Fatalf("ReadWorkflows = %+v, %v; want an error", snapshot, err)
+				}
+				blamesTheToken := errors.Is(err, conformance.ErrContentsUnreadable)
+				if blamesTheToken || !errors.Is(err, github.ErrStatus) || github.StatusOf(err) != limit.status {
+					t.Errorf("err = %v, want the %d status error and no claim that the token lacks a permission", err, limit.status)
+				}
+			})
+		}
+	}
+}
+
+func TestReadWorkflowsNamesThePermissionARefusedNestedBlobNeeds(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			routes := nestedRoutes()
+			routes[blobPathOf("sha-x.yml")] = respond(status, `{"message":"Resource not accessible by personal access token"}`)
+
+			snapshot, _, err := readWorkflows(t, routes)
+
+			if !errors.Is(err, github.ErrPermission) || snapshot != nil {
+				t.Fatalf("ReadWorkflows = %+v, %v; want ErrPermission and no snapshot", snapshot, err)
+			}
+			if want := "(Contents: read)"; !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %q, want it to name %s", err, want)
+			}
+		})
+	}
+}
+
+func TestReadWorkflowsRetriesATransientFailureOnEveryNestedRequest(t *testing.T) {
+	for _, path := range slices.Sorted(maps.Keys(nestedRoutes())) {
+		t.Run(path, func(t *testing.T) { requireServedAfterTwoGatewayFailures(t, path) })
+	}
+}
+
+func requireServedAfterTwoGatewayFailures(t *testing.T, path string) {
+	t.Helper()
+	routes := nestedRoutes()
+	routes[path] = failThenServe(2, http.StatusBadGateway, routes[path])
+
+	snapshot, fake, err := readWorkflows(t, routes)
+
+	if err != nil || len(snapshot.OtherYAML) != 3 {
+		t.Fatalf("ReadWorkflows = %+v, %v; want the three other YAML files after two retries", snapshot, err)
+	}
+	if got := fake.Count(path); got != 3 {
+		t.Errorf("%s requested %d times, want 3", path, got)
+	}
+	requireBackoffs(t, fake, 1, 2)
 }
 
 func TestReadWorkflowsWithACancelledContextMakesNoRequest(t *testing.T) {

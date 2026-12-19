@@ -519,3 +519,348 @@ func TestNormaliseReportsReadFailures(t *testing.T) {
 		}
 	})
 }
+
+func TestNormaliseWorkflowTriggerTypes(t *testing.T) {
+	block := "name: ci\non:\n  pull_request:\n    types:\n      - opened\n      - edited\n  push:\njobs: {}\n"
+	flow := "name: ci\non:\n  pull_request:\n    types: [opened, edited]\njobs: {}\n"
+	none := "name: ci\non:\n  pull_request:\n    branches: [master]\njobs: {}\n"
+	scalar := "name: ci\non: pull_request\njobs: {}\n"
+	tests := []struct {
+		name string
+		src  string
+		want *workflowfacts.Filter
+	}{
+		{"block sequence is at the line of the first type", block,
+			&workflowfacts.Filter{Patterns: []string{"opened", "edited"}, Line: lineOf(t, block, "- opened")}},
+		{"flow sequence", flow,
+			&workflowfacts.Filter{Patterns: []string{"opened", "edited"}, Line: lineOf(t, flow, "types:")}},
+		{"a trigger with other filters and no types", none, nil},
+		{"a scalar trigger", scalar, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := triggerOf(t, normalise(t, tt.src), "pull_request")
+			requireSame(t, "types", got.Types, tt.want)
+		})
+	}
+	push := triggerOf(t, normalise(t, block), "push")
+	if push.Types != nil {
+		t.Fatalf("a push trigger without types has Types = %+v", push.Types)
+	}
+}
+
+const envWorkflow = `name: ci
+on: push
+env:
+  ZED: '1'
+  ALPHA: '2'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      MID: a
+      BASH_ENV: x
+    container:
+      image: alpine
+      env:
+        OMEGA: '1'
+        BETA: '2'
+    steps:
+      - run: task a
+        env:
+          STEP_Z: '1'
+          STEP_A: '2'
+      - run: task b
+  dynamic:
+    runs-on: ubuntu-latest
+    env: ${{ fromJSON(vars.E) }}
+    steps:
+      - run: task c
+        env: ${{ fromJSON(vars.S) }}
+  plain:
+    runs-on: ubuntu-latest
+    container: alpine:3
+    steps:
+      - run: task d
+`
+
+func TestNormaliseWorkflowEnvBlocks(t *testing.T) {
+	line := func(needle string) int { return lineOf(t, envWorkflow, needle) }
+	workflow := normalise(t, envWorkflow)
+	requireSame(t, "workflow env", workflow.Env, &workflowfacts.Env{Vars: []workflowfacts.Value{
+		{Value: "ALPHA", Line: line("ALPHA:")},
+		{Value: "ZED", Line: line("ZED:")},
+	}})
+	jobs := map[string]workflowfacts.Job{}
+	for _, job := range workflow.Jobs {
+		jobs[job.ID] = job
+	}
+	build := jobs["build"]
+	requireSame(t, "job env", build.Env, &workflowfacts.Env{Vars: []workflowfacts.Value{
+		{Value: "BASH_ENV", Line: line("BASH_ENV:")},
+		{Value: "MID", Line: line("MID:")},
+	}})
+	requireSame(t, "container env", build.ContainerEnv, &workflowfacts.Env{Vars: []workflowfacts.Value{
+		{Value: "BETA", Line: line("BETA:")},
+		{Value: "OMEGA", Line: line("OMEGA:")},
+	}})
+	requireSame(t, "step env", build.Steps[0].Env, &workflowfacts.Env{Vars: []workflowfacts.Value{
+		{Value: "STEP_A", Line: line("STEP_A:")},
+		{Value: "STEP_Z", Line: line("STEP_Z:")},
+	}})
+	if build.Steps[1].Env != nil {
+		t.Fatalf("a step without env has Env = %+v", build.Steps[1].Env)
+	}
+	dynamic := jobs["dynamic"]
+	requireSame(t, "job env expression", dynamic.Env, &workflowfacts.Env{
+		Expression: &workflowfacts.Value{Value: "${{ fromJSON(vars.E) }}", Line: line("fromJSON(vars.E)")},
+		Vars:       []workflowfacts.Value{},
+	})
+	requireSame(t, "step env expression", dynamic.Steps[0].Env, &workflowfacts.Env{
+		Expression: &workflowfacts.Value{Value: "${{ fromJSON(vars.S) }}", Line: line("fromJSON(vars.S)")},
+		Vars:       []workflowfacts.Value{},
+	})
+	plain := jobs["plain"]
+	if plain.Env != nil || plain.ContainerEnv != nil {
+		t.Fatalf("a job without env blocks has Env = %+v, ContainerEnv = %+v", plain.Env, plain.ContainerEnv)
+	}
+}
+
+func TestNormaliseWorkflowJobIfAndNeeds(t *testing.T) {
+	src := "name: ci\non: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: task a\n" +
+		"  b:\n    runs-on: x\n    steps:\n      - run: task b\n" +
+		"  required:\n    needs: [a, b]\n    if: ${{ always() }}\n    runs-on: x\n    steps:\n      - run: task c\n"
+	workflow := normalise(t, src)
+	if len(workflow.Jobs) != 3 {
+		t.Fatalf("jobs = %+v", workflow.Jobs)
+	}
+	required := workflow.Jobs[2]
+	if required.ID != "required" {
+		t.Fatalf("jobs are sorted by id, got %q last", required.ID)
+	}
+	requireSame(t, "if", required.If, &workflowfacts.Value{Value: "${{ always() }}", Line: lineOf(t, src, "if: ${{")})
+	if !slices.Equal(required.Needs, []string{"a", "b"}) {
+		t.Fatalf("Needs = %v, want [a b]", required.Needs)
+	}
+	for _, job := range workflow.Jobs[:2] {
+		if job.If != nil || len(job.Needs) != 0 {
+			t.Fatalf("job %s without if and needs has If = %+v, Needs = %v", job.ID, job.If, job.Needs)
+		}
+	}
+	scalarNeeds := normalise(t, "name: ci\non: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: task a\n"+
+		"  b:\n    needs: a\n    runs-on: x\n    steps:\n      - run: task b\n")
+	if !slices.Equal(scalarNeeds.Jobs[1].Needs, []string{"a"}) {
+		t.Fatalf("Needs of a scalar needs = %v, want [a]", scalarNeeds.Jobs[1].Needs)
+	}
+}
+
+const compositeAction = `# the setup action
+name: setup
+runs:
+  using: composite
+  steps:
+    - run: task build
+      shell: bash
+      continue-on-error: true
+      env:
+        ZED: '1'
+        BASH_ENV: x
+    - uses: actions/checkout@abc
+    - name: dynamic
+      shell: sh
+      run: echo hi
+      env: ${{ fromJSON(inputs.e) }}
+`
+
+func TestNormaliseReadsCompositeActions(t *testing.T) {
+	line := func(needle string) int { return lineOf(t, compositeAction, needle) }
+	fsys := mapFS(map[string]string{".github/actions/x/action.yml": compositeAction})
+	repo, err := workflowfacts.Normalise(fsys)
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
+	}
+	if len(repo.Actions) != 1 || repo.Actions[0].File != ".github/actions/x/action.yml" {
+		t.Fatalf("Actions = %+v", repo.Actions)
+	}
+	requireSame(t, "steps", repo.Actions[0].Steps, []workflowfacts.Step{
+		{
+			Run:             &workflowfacts.Value{Value: "task build", Line: line("run: task build")},
+			Shell:           &workflowfacts.Value{Value: "bash", Line: line("shell: bash")},
+			ContinueOnError: &workflowfacts.Value{Value: "true", Line: line("continue-on-error")},
+			Env: &workflowfacts.Env{Vars: []workflowfacts.Value{
+				{Value: "BASH_ENV", Line: line("BASH_ENV:")},
+				{Value: "ZED", Line: line("ZED:")},
+			}},
+			Line: line("- run: task build"),
+		},
+		{Uses: "actions/checkout@abc", Line: line("- uses:")},
+		{
+			Run:   &workflowfacts.Value{Value: "echo hi", Line: line("run: echo hi")},
+			Shell: &workflowfacts.Value{Value: "sh", Line: line("shell: sh")},
+			Env: &workflowfacts.Env{
+				Expression: &workflowfacts.Value{Value: "${{ fromJSON(inputs.e) }}", Line: line("fromJSON(inputs.e)")},
+				Vars:       []workflowfacts.Value{},
+			},
+			Line: line("- name: dynamic"),
+		},
+	})
+	if len(repo.YAMLFiles) != 1 || repo.YAMLFiles[0].File != ".github/actions/x/action.yml" {
+		t.Fatalf("an action file is also a YAML file: %+v", repo.YAMLFiles)
+	}
+}
+
+func TestNormaliseActionKinds(t *testing.T) {
+	node20 := "name: x\nruns:\n  using: node20\n  main: index.js\n"
+	docker := "name: x\nruns:\n  using: docker\n  image: Dockerfile\n"
+	upper := "name: x\nruns:\n  using: Composite\n  steps:\n    - run: task a\n      shell: bash\n"
+	tests := []struct {
+		name, file, src string
+		steps           int
+	}{
+		{"node action has no steps", ".github/actions/n/action.yml", node20, 0},
+		{"docker action has no steps", ".github/actions/d/action.yml", docker, 0},
+		{"an empty action file has no steps", ".github/actions/e/action.yml", "", 0},
+		{"composite is matched without regard to case", ".github/actions/c/action.yml", upper, 1},
+		{"the yaml extension is an action too", ".github/actions/c/action.yaml", upper, 1},
+		{"an action at the top of .github", ".github/action.yml", upper, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo, err := workflowfacts.Normalise(mapFS(map[string]string{tt.file: tt.src}))
+			if err != nil {
+				t.Fatalf("Normalise: %v", err)
+			}
+			if len(repo.Actions) != 1 || repo.Actions[0].File != tt.file {
+				t.Fatalf("Actions = %+v", repo.Actions)
+			}
+			if steps := repo.Actions[0].Steps; steps == nil || len(steps) != tt.steps {
+				t.Fatalf("Steps = %#v, want %d non-nil steps", steps, tt.steps)
+			}
+		})
+	}
+}
+
+func TestNormaliseFailsOnAnActionThatIsNotYAML(t *testing.T) {
+	for name, src := range map[string]string{
+		"unclosed flow sequence": "name: x\nruns:\n  using: composite\n  steps: [\n",
+		"tab indentation":        "name: x\nruns:\n\tusing: composite\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			const file = ".github/actions/broken/action.yml"
+			repo, err := workflowfacts.Normalise(mapFS(map[string]string{file: src}))
+			if err == nil {
+				t.Fatalf("no error: %+v", repo)
+			}
+			if repo != nil {
+				t.Fatalf("repository returned with the error: %+v", repo)
+			}
+			if !strings.Contains(err.Error(), file) {
+				t.Fatalf("the error does not name the action file: %v", err)
+			}
+		})
+	}
+}
+
+func TestNormaliseFailsOnACompositeStepThatIsNotAMapping(t *testing.T) {
+	const file = ".github/actions/c/action.yml"
+	src := "name: x\nruns:\n  using: composite\n  steps:\n    - just a string\n"
+	_, err := workflowfacts.Normalise(mapFS(map[string]string{file: src}))
+	if err == nil {
+		t.Fatal("no error for a step that is a string")
+	}
+	if !strings.Contains(err.Error(), file) || !strings.Contains(err.Error(), "step 1") {
+		t.Fatalf("the error does not name the file and the step: %v", err)
+	}
+}
+
+func TestNormaliseScansOtherYAMLFilesForCommentsOnly(t *testing.T) {
+	issueTemplate := "# zizmor: ignore[x]\nname: bug\nabout: [unclosed\n"
+	dependabot := "version: 2\nupdates: []  # keep\n"
+	fsys := mapFS(map[string]string{
+		".github/ISSUE_TEMPLATE/bug.yml": issueTemplate,
+		".github/dependabot.yml":         dependabot,
+		".github/notes.txt":              "# not yaml by extension",
+		"docs/other.yml":                 "# outside .github",
+	})
+	repo, err := workflowfacts.Normalise(fsys)
+	if err != nil {
+		t.Fatalf("a file that is not an action is never parsed: %v", err)
+	}
+	if len(repo.Actions) != 0 {
+		t.Fatalf("Actions = %+v, want none", repo.Actions)
+	}
+	got := map[string][]workflowfacts.Comment{}
+	for _, file := range repo.YAMLFiles {
+		got[file.File] = file.Comments
+	}
+	if len(got) != 2 {
+		t.Fatalf("YAMLFiles = %+v, want the issue template and dependabot.yml", repo.YAMLFiles)
+	}
+	requireSame(t, "issue template comments", got[".github/ISSUE_TEMPLATE/bug.yml"],
+		[]workflowfacts.Comment{{Text: "# zizmor: ignore[x]", Line: 1}})
+	requireSame(t, "dependabot comments", got[".github/dependabot.yml"], []workflowfacts.Comment{{Text: "# keep", Line: 2}})
+}
+
+func TestNormaliseYAMLFilesExcludeWorkflowsDirectlyUnderTheWorkflowsDirectory(t *testing.T) {
+	ci := "name: ci\non: push\njobs: {}\n"
+	fsys := mapFS(map[string]string{
+		".github/workflows/ci.yml":     ci,
+		".github/workflows/lint.yaml":  ci,
+		".github/workflows/sub/x.yml":  "# nested\n",
+		".github/workflows/sub/y.yaml": "# nested too\n",
+		".github/actions/a/action.yml": "runs:\n  using: node20\n",
+	})
+	repo, err := workflowfacts.Normalise(fsys)
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
+	}
+	files := make([]string, 0, len(repo.YAMLFiles))
+	for _, file := range repo.YAMLFiles {
+		files = append(files, file.File)
+	}
+	slices.Sort(files)
+	want := []string{".github/actions/a/action.yml", ".github/workflows/sub/x.yml", ".github/workflows/sub/y.yaml"}
+	if !slices.Equal(files, want) {
+		t.Fatalf("YAMLFiles = %v, want %v", files, want)
+	}
+}
+
+func TestNormaliseWithoutDotGitHubHasNoActionsOrYAMLFiles(t *testing.T) {
+	repo, err := workflowfacts.Normalise(mapFS(map[string]string{"Taskfile.yml": "version: '3'\n"}))
+	if err != nil {
+		t.Fatalf("Normalise: %v", err)
+	}
+	if repo.Actions == nil || len(repo.Actions) != 0 || repo.YAMLFiles == nil || len(repo.YAMLFiles) != 0 {
+		t.Fatalf("Actions = %#v, YAMLFiles = %#v, want empty non-nil lists", repo.Actions, repo.YAMLFiles)
+	}
+}
+
+func TestNormaliseReportsYAMLFileListingAndReadFailures(t *testing.T) {
+	files := map[string]string{".github/actions/a/action.yml": "runs:\n  using: node20\n"}
+	t.Run("unreadable action", func(t *testing.T) {
+		fsys := failingFS{MapFS: mapFS(files), failRead: ".github/actions/a/action.yml"}
+		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+			t.Fatalf("error = %v, want the disk failure", err)
+		}
+	})
+	t.Run("unlistable action directory", func(t *testing.T) {
+		fsys := failingFS{MapFS: mapFS(files), failDir: ".github/actions/a"}
+		if _, err := workflowfacts.Normalise(fsys); !errors.Is(err, errDisk) {
+			t.Fatalf("error = %v, want the disk failure", err)
+		}
+	})
+}
+
+func TestRepositoryAddYAMLFile(t *testing.T) {
+	repo := &workflowfacts.Repository{}
+	if err := repo.AddYAMLFile(".github/dependabot.yml", []byte("version: [unclosed\n# c\n")); err != nil {
+		t.Fatalf("a file that is not an action is never parsed: %v", err)
+	}
+	err := repo.AddYAMLFile(".github/actions/a/action.yml", []byte("runs: [\n"))
+	if err == nil || !strings.Contains(err.Error(), ".github/actions/a/action.yml") {
+		t.Fatalf("error = %v, want one naming the action file", err)
+	}
+	if len(repo.Actions) != 0 {
+		t.Fatalf("a broken action is not added: %+v", repo.Actions)
+	}
+}

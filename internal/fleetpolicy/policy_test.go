@@ -39,9 +39,10 @@ func newEngine(t *testing.T) *fleetpolicy.Engine {
 }
 
 type repoSpec struct {
-	files  map[string]string
-	name   string
-	branch string
+	files   map[string]string
+	actions []workflowfacts.Action
+	name    string
+	branch  string
 }
 
 func (s repoSpec) load(t *testing.T) *workflowfacts.Repository {
@@ -54,6 +55,7 @@ func (s repoSpec) load(t *testing.T) *workflowfacts.Repository {
 	if err != nil {
 		t.Fatalf("Normalise: %v", err)
 	}
+	repo.Actions = append(repo.Actions, s.actions...)
 	repo.Name = cmpOr(s.name, defaultRepo)
 	repo.DefaultBranch = cmpOr(s.branch, defaultBranch)
 	return repo

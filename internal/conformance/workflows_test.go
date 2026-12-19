@@ -462,3 +462,231 @@ func TestCheckNamesTheRepositoryOfTheViolationsAsOwnerSlashName(t *testing.T) {
 		t.Errorf("Check = %v, %v; want one violation of Some-Owner/Some-Repo", violations, err)
 	}
 }
+
+const (
+	actionPath   = ".github/actions/a/action.yml"
+	dockerAction = "name: a\ndescription: d\nruns:\n  using: docker\n  image: docker://alpine:3\n"
+)
+
+var sharedDriftChecker = sync.OnceValues(func() (*conformance.WorkflowChecker, error) {
+	return conformance.NewWorkflowChecker(context.Background(), conformance.ReportBaselineDrift())
+})
+
+func newDriftChecker(t *testing.T) *conformance.WorkflowChecker {
+	t.Helper()
+	checker, err := sharedDriftChecker()
+	if err != nil {
+		t.Fatalf("NewWorkflowChecker with ReportBaselineDrift: %v", err)
+	}
+	return checker
+}
+
+func checkWith(
+	t *testing.T, checker *conformance.WorkflowChecker, stage fleetpolicy.Stage, snapshot *conformance.WorkflowSnapshot,
+) []conformance.Violation {
+	t.Helper()
+	violations, err := checker.Check(t.Context(), workflowRepository(), snapshot, entryAt(stage, baselineContent))
+	if err != nil {
+		t.Fatalf("Check at %s: %v", stage, err)
+	}
+	return violations
+}
+
+func withOtherYAML(snapshot *conformance.WorkflowSnapshot, path, content string) *conformance.WorkflowSnapshot {
+	snapshot.OtherYAML = append(snapshot.OtherYAML, github.File{Path: path, Content: []byte(content)})
+	return snapshot
+}
+
+func TestCheckWithReportBaselineDriftReportsABaselineThatDiffersOrIsMissingAtEveryStage(t *testing.T) {
+	snapshots := []struct {
+		name   string
+		build  func() *conformance.WorkflowSnapshot
+		detail string
+	}{
+		{
+			"a baseline that differs",
+			func() *conformance.WorkflowSnapshot {
+				return withWorkflow(conformingSnapshot(), baselineFile, baselineContent+"# edited\n")
+			},
+			": differs from the rendering",
+		},
+		{
+			"a missing baseline",
+			func() *conformance.WorkflowSnapshot { return withoutWorkflow(conformingSnapshot(), baselineFile) },
+			": missing",
+		},
+	}
+	stages := []struct {
+		stage         fleetpolicy.Stage
+		driftVerdict  string
+		plainReported bool
+		plainVerdict  string
+	}{
+		{fleetpolicy.StageSynced, "reported at stage synced", true, "reported at stage synced"},
+		{fleetpolicy.StageGated, "reported as drift at stage gated", false, "fails at stage gated"},
+		{fleetpolicy.StageStrict, "reported as drift at stage strict", false, "fails at stage strict"},
+	}
+	for _, snapshot := range snapshots {
+		for _, tt := range stages {
+			t.Run(snapshot.name+" at "+string(tt.stage), func(t *testing.T) {
+				rule := ": universal rule baseline: " + baselineFile + snapshot.detail
+
+				drift := checkWith(t, newDriftChecker(t), tt.stage, snapshot.build())
+				requireOne(t, drift, true, tt.driftVerdict+rule)
+				if !strings.HasPrefix(drift[0].Detail, tt.driftVerdict+": universal rule baseline") {
+					t.Errorf("Detail = %q, want it to start with %q", drift[0].Detail, tt.driftVerdict+": universal rule baseline")
+				}
+
+				plain := checkWith(t, newChecker(t), tt.stage, snapshot.build())
+				requireOne(t, plain, tt.plainReported, tt.plainVerdict+rule)
+			})
+		}
+	}
+}
+
+func TestCheckWithReportBaselineDriftStillFailsEveryOtherViolationOfTheStage(t *testing.T) {
+	ci := strings.Replace(ciContent, "    runs-on: my-runner\n", "    runs-on: my-runner\n    continue-on-error: true\n", 1)
+	drifted := func() *conformance.WorkflowSnapshot {
+		snapshot := withWorkflow(conformingSnapshot(), baselineFile, baselineContent+"# edited\n")
+		return withWorkflow(snapshot, ciFile, ci)
+	}
+	byVerdict := func(violations []conformance.Violation, rule string) *conformance.Violation {
+		for i := range violations {
+			if strings.Contains(violations[i].Detail, " rule "+rule+": ") {
+				return &violations[i]
+			}
+		}
+		t.Fatalf("no %s violation in:\n%s", rule, describeViolations(violations))
+		return nil
+	}
+
+	t.Run("a universal rule at gated", func(t *testing.T) {
+		violations := checkWith(t, newDriftChecker(t), fleetpolicy.StageGated, drifted())
+
+		if len(violations) != 2 {
+			t.Fatalf("got %d violations, want the drift and continue-on-error:\n%s", len(violations), describeViolations(violations))
+		}
+		if v := byVerdict(violations, "baseline"); !v.Reported || !strings.HasPrefix(v.Detail, "reported as drift at stage gated: ") {
+			t.Errorf("baseline violation = %+v, want the drift reported", v)
+		}
+		if v := byVerdict(violations, "continue-on-error"); v.Reported || !strings.HasPrefix(v.Detail, "fails at stage gated: ") {
+			t.Errorf("continue-on-error violation = %+v, want it failing at gated", v)
+		}
+	})
+
+	t.Run("a toolchain rule at strict", func(t *testing.T) {
+		ci := strings.Replace(ciContent, "run: task test", "run: make test", 1)
+		snapshot := withWorkflow(withoutWorkflow(conformingSnapshot(), baselineFile), ciFile, ci)
+
+		violations := checkWith(t, newDriftChecker(t), fleetpolicy.StageStrict, snapshot)
+
+		if len(violations) != 2 {
+			t.Fatalf("got %d violations, want the missing baseline and the command:\n%s", len(violations), describeViolations(violations))
+		}
+		if v := byVerdict(violations, "baseline"); !v.Reported {
+			t.Errorf("baseline violation = %+v, want the drift reported", v)
+		}
+		if v := byVerdict(violations, "task-run"); v.Reported || !strings.HasPrefix(v.Detail, "fails at stage strict: toolchain rule ") {
+			t.Errorf("task-run violation = %+v, want it failing at strict", v)
+		}
+	})
+
+	t.Run("a workflow that is not YAML at gated", func(t *testing.T) {
+		snapshot := withWorkflow(drifted(), ".github/workflows/broken.yml", "name: [unclosed\n")
+
+		violations := checkWith(t, newDriftChecker(t), fleetpolicy.StageGated, snapshot)
+
+		if v := byVerdict(violations, "workflow-syntax"); v.Reported {
+			t.Errorf("workflow-syntax violation = %+v, want it failing at gated", v)
+		}
+	})
+}
+
+func TestCheckTurnsAnActionThatIsNotYAMLIntoAViolationNotAnError(t *testing.T) {
+	checkers := map[string]func(*testing.T) *conformance.WorkflowChecker{"default": newChecker, "report drift": newDriftChecker}
+	for name, newChecker := range checkers {
+		t.Run(name, func(t *testing.T) {
+			snapshot := withOtherYAML(conformingSnapshot(), actionPath, "name: a\nruns:\n  using: composite\n  steps: [\n")
+
+			violations := checkWith(t, newChecker(t), fleetpolicy.StageGated, snapshot)
+
+			requireOne(t, violations, false, "fails at stage gated: universal rule workflow-syntax: "+actionPath+": ")
+		})
+	}
+}
+
+func TestCheckOnlyScansOtherYAMLFilesThatAreNotActionsForComments(t *testing.T) {
+	snapshot := withOtherYAML(conformingSnapshot(), ".github/dependabot.yml", "version: [unclosed\n# a comment\n")
+
+	if violations := check(t, fleetpolicy.StageStrict, snapshot); len(violations) != 0 {
+		t.Errorf("violations:\n%s\nwant none for a file that is not an action, whatever it holds", describeViolations(violations))
+	}
+}
+
+func TestCheckRefusesAZizmorIgnoreCommentInAnyYAMLFileUnderDotGitHub(t *testing.T) {
+	snapshot := withOtherYAML(conformingSnapshot(), ".github/dependabot.yml", "version: 2\nupdates: []  # zizmor: ignore[x]\n")
+	snapshot = withOtherYAML(snapshot, actionPath, "# zizmor: ignore[y]\n"+dockerAction)
+
+	violations := check(t, fleetpolicy.StageGated, snapshot)
+
+	if len(violations) != 2 {
+		t.Fatalf("got %d violations, want one per file:\n%s", len(violations), describeViolations(violations))
+	}
+	for _, want := range []string{
+		"fails at stage gated: universal rule zizmor-suppression: .github/dependabot.yml:2: ",
+		"fails at stage gated: universal rule zizmor-suppression: " + actionPath + ":1: ",
+	} {
+		if !strings.Contains(describeViolations(violations), want) {
+			t.Errorf("violations lack %q:\n%s", want, describeViolations(violations))
+		}
+	}
+}
+
+func TestCheckLintsAgainstTheLocalActionsOfTheSnapshot(t *testing.T) {
+	ci := strings.Replace(ciContent, "      - run: task test\n",
+		"      - uses: ./.github/actions/a\n        with:\n          nope: x\n      - run: task test\n", 1)
+	definingInput := strings.Replace(dockerAction, "runs:", "inputs:\n  nope:\n    description: d\nruns:", 1)
+	snapshot := func(action string) *conformance.WorkflowSnapshot {
+		return withOtherYAML(withWorkflow(conformingSnapshot(), ciFile, ci), actionPath, action)
+	}
+
+	t.Run("an input the action defines", func(t *testing.T) {
+		if violations := check(t, fleetpolicy.StageStrict, snapshot(definingInput)); len(violations) != 0 {
+			t.Errorf("violations:\n%s", describeViolations(violations))
+		}
+	})
+
+	t.Run("an input the action does not define", func(t *testing.T) {
+		violations := check(t, fleetpolicy.StageStrict, snapshot(dockerAction))
+
+		requireOne(t, violations, false, "fails at stage strict: universal rule actionlint: "+ciFile+":", "nope")
+	})
+}
+
+func TestCheckReadsTheCompositeActionsOfTheSnapshot(t *testing.T) {
+	const header = "name: a\ndescription: d\nruns:\n  using: composite\n  steps:\n"
+	t.Run("one Task call", func(t *testing.T) {
+		snapshot := withOtherYAML(conformingSnapshot(), actionPath, header+"    - run: task build\n      shell: bash\n")
+
+		if violations := check(t, fleetpolicy.StageStrict, snapshot); len(violations) != 0 {
+			t.Errorf("violations:\n%s", describeViolations(violations))
+		}
+	})
+
+	t.Run("a command that is not a Task call", func(t *testing.T) {
+		snapshot := withOtherYAML(conformingSnapshot(), actionPath, header+"    - run: echo hi\n      shell: bash\n")
+
+		violations := check(t, fleetpolicy.StageStrict, snapshot)
+
+		requireOne(t, violations, false, "fails at stage strict: toolchain rule task-run: "+actionPath+":6: ")
+	})
+
+	t.Run("BASH_ENV in a step", func(t *testing.T) {
+		step := "    - run: task build\n      shell: bash\n      env:\n        BASH_ENV: x\n"
+		snapshot := withOtherYAML(conformingSnapshot(), actionPath, header+step)
+
+		violations := check(t, fleetpolicy.StageStrict, snapshot)
+
+		requireOne(t, violations, false, "fails at stage strict: toolchain rule shell-env: "+actionPath+":9: ")
+	})
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -142,9 +143,16 @@ func listed(name string) conformance.Repository {
 // tail is the part of run after the repositories are listed.
 func (h *harness) tail(t *testing.T, repositories []conformance.Repository, entries cipolicy.Entries) int {
 	t.Helper()
+	return h.tailWith(t, repositories, entries)
+}
+
+func (h *harness) tailWith(t *testing.T, repositories []conformance.Repository, entries cipolicy.Entries,
+	options ...conformance.CheckerOption,
+) int {
+	t.Helper()
 	client := conformance.NewGitHubClient(h.env.httpClient, h.env.endpoint, testToken, h.env.backoff)
 	result := conformance.Check(repositories)
-	belowStrict, err := checkWorkflows(context.Background(), client, repositories, entries, &result)
+	belowStrict, err := checkWorkflows(context.Background(), client, repositories, entries, &result, options...)
 	if err != nil {
 		return fail(h.env.stderr, err)
 	}
@@ -849,5 +857,164 @@ func TestRunExitsTwoWhenTheSummaryLineOfAPolicyRunCannotBeWritten(t *testing.T) 
 
 	if code := h.run("--ci-policy", path); code != 2 {
 		t.Errorf("exit code = %d, want 2", code)
+	}
+}
+
+func TestRunWithAnEmptyPolicyPathFailsOnItsOwnCauseBeforeTheTokenAndAnyRequest(t *testing.T) {
+	for _, args := range [][]string{{"--ci-policy="}, {"--ci-policy", ""}, {"--ci-policy=", "--report-baseline-drift"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			h := newHarness(t, "", nil)
+
+			code := h.run(args...)
+
+			if code != 2 {
+				t.Errorf("exit code = %d, want 2", code)
+			}
+			if stderr := h.stderr.String(); !strings.Contains(stderr, "--ci-policy names no file") || strings.Contains(stderr, "GITHUB_TOKEN") {
+				t.Errorf("stderr = %q, want the empty policy named and the token not blamed", stderr)
+			}
+			if h.stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", h.stdout)
+			}
+			requireNoRequests(t, h)
+		})
+	}
+}
+
+func TestParseFlagsReadsTheReportBaselineDriftFlag(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		wantDrift bool
+		wantPath  string
+	}{
+		{"absent", []string{"--ci-policy", "p.json"}, false, "p.json"},
+		{"present", []string{"--ci-policy", "p.json", "--report-baseline-drift"}, true, "p.json"},
+		{"present before the policy", []string{"--report-baseline-drift", "--ci-policy=p.json"}, true, "p.json"},
+		{"present without a policy", []string{"--report-baseline-drift"}, true, ""},
+		{"explicitly false", []string{"--ci-policy", "p.json", "--report-baseline-drift=false"}, false, "p.json"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stderr := &bytes.Buffer{}
+
+			opts, code := parseFlags(tt.args, stderr)
+
+			if opts == nil || code != 0 {
+				t.Fatalf("parseFlags = %+v, %d; want options and 0; stderr: %s", opts, code, stderr)
+			}
+			if opts.reportDrift != tt.wantDrift || opts.policyPath != tt.wantPath {
+				t.Errorf("options = %+v, want reportDrift %t and policyPath %q", opts, tt.wantDrift, tt.wantPath)
+			}
+		})
+	}
+}
+
+func TestParseFlagsRefusesAnEmptyPolicyPathWhetherOrNotTheFlagIsGivenAValue(t *testing.T) {
+	for _, args := range [][]string{{"--ci-policy="}, {"--ci-policy", ""}} {
+		stderr := &bytes.Buffer{}
+
+		opts, code := parseFlags(args, stderr)
+
+		if opts != nil || code != 2 || !strings.Contains(stderr.String(), "--ci-policy names no file") {
+			t.Errorf("parseFlags(%q) = %+v, %d, stderr %q; want no options, 2 and the empty policy named", args, opts, code, stderr)
+		}
+	}
+	opts, code := parseFlags(nil, &bytes.Buffer{})
+	if opts == nil || code != 0 || opts.policyPath != "" {
+		t.Errorf("parseFlags without the flag = %+v, %d; want options with no policy", opts, code)
+	}
+}
+
+func TestRunHelpListsTheReportBaselineDriftFlag(t *testing.T) {
+	h := newHarness(t, "", nil)
+
+	code := h.run("--help")
+
+	stderr := h.stderr.String()
+	if code != 0 || !strings.Contains(stderr, "-report-baseline-drift") || !strings.Contains(stderr, "[--report-baseline-drift]") {
+		t.Errorf("exit code = %d, stderr = %q; want 0 and usage listing -report-baseline-drift", code, stderr)
+	}
+	if !strings.Contains(stderr, conformance.BaselinePath) {
+		t.Errorf("stderr = %q, want the usage to say which file the flag is about", stderr)
+	}
+	requireNoRequests(t, h)
+}
+
+func TestRunWithReportBaselineDriftAloneChecksNoWorkflow(t *testing.T) {
+	h := newHarness(t, testToken, organisationRoutes(testOwner, repoJSON{name: "one", licence: "Apache-2.0"}))
+
+	code := h.run("--report-baseline-drift")
+
+	if got, want := h.stderr.String(), "abrosimov: 1 repositories checked, 0 violation(s)\n"; code != 0 || got != want {
+		t.Errorf("exit code = %d, stderr = %q; want 0 and %q", code, got, want)
+	}
+}
+
+func TestCheckWorkflowsWithReportBaselineDriftExitsZeroOnBaselineDriftAlone(t *testing.T) {
+	differing := with(conformingRepository(), "baseline.yml", baselineContent+"# edited\n")
+	tests := []struct {
+		name       string
+		stage      fleetpolicy.Stage
+		repository checkedRepository
+		detail     string
+		below      string
+	}{
+		{"gated, no baseline", fleetpolicy.StageGated, withoutBaseline(conformingRepository()), ": missing", "1"},
+		{"gated, a baseline that differs", fleetpolicy.StageGated, differing, ": differs from the rendering", "1"},
+		{"strict, no baseline", fleetpolicy.StageStrict, withoutBaseline(conformingRepository()), ": missing", "0"},
+		{"strict, a baseline that differs", fleetpolicy.StageStrict, differing, ": differs from the rendering", "0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries := cipolicy.Entries{entryOf("one", tt.stage)}
+			repositories := []conformance.Repository{listed("one")}
+			line := "abrosimov/one: workflow policy: reported as drift at stage " + string(tt.stage) +
+				": universal rule baseline: " + baselineFile + tt.detail
+
+			reporting := newHarness(t, testToken, snapshotRoutes("one", tt.repository))
+			codeReporting := reporting.tailWith(t, repositories, entries, conformance.ReportBaselineDrift())
+			failing := newHarness(t, testToken, snapshotRoutes("one", tt.repository))
+			codeFailing := failing.tail(t, repositories, entries)
+
+			if codeReporting != 0 {
+				t.Errorf("exit code with the option = %d, want 0; stdout: %s stderr: %s", codeReporting, reporting.stdout, reporting.stderr)
+			}
+			if first, _, _ := strings.Cut(reporting.stdout.String(), "\n"); !strings.HasPrefix(first, line) {
+				t.Errorf("first stdout line = %q, want it to start with %q", first, line)
+			}
+			wantStderr := "abrosimov: 1 repositories checked, 1 violation(s), 0 failing, " + tt.below + " below strict\n"
+			if reporting.stderr.String() != wantStderr {
+				t.Errorf("stderr with the option = %q, want %q", reporting.stderr, wantStderr)
+			}
+			wantVerdict := "workflow policy: fails at stage " + string(tt.stage) + ": universal rule baseline"
+			if codeFailing != 1 || !strings.Contains(failing.stdout.String(), wantVerdict) {
+				t.Errorf("without the option: exit code = %d, stdout = %q; want 1 and %q", codeFailing, failing.stdout, wantVerdict)
+			}
+		})
+	}
+}
+
+func TestCheckWorkflowsWithReportBaselineDriftStillFailsOnAnyOtherUniversalViolation(t *testing.T) {
+	ci := strings.Replace(ciContent, "    runs-on: my-runner\n", "    runs-on: my-runner\n    continue-on-error: true\n", 1)
+	repository := with(withoutBaseline(conformingRepository()), "ci.yml", ci)
+	h := newHarness(t, testToken, snapshotRoutes("one", repository))
+
+	code := h.tailWith(t, []conformance.Repository{listed("one")}, cipolicy.Entries{entryOf("one", fleetpolicy.StageGated)},
+		conformance.ReportBaselineDrift())
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; stdout: %s stderr: %s", code, h.stdout, h.stderr)
+	}
+	for _, want := range []string{
+		"workflow policy: reported as drift at stage gated: universal rule baseline: ",
+		"workflow policy: fails at stage gated: universal rule continue-on-error: ",
+	} {
+		if !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("stdout = %q, want it to contain %q", h.stdout, want)
+		}
+	}
+	if want := "abrosimov: 1 repositories checked, 2 violation(s), 1 failing, 1 below strict\n"; h.stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", h.stderr, want)
 	}
 }

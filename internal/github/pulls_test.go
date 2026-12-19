@@ -398,3 +398,58 @@ func TestClosedPullsAsksForThePullRequestsPermission(t *testing.T) {
 		return errors.Join(errs...)
 	})
 }
+
+func TestClosePullPatchesTheStateOfThePullRequestWithThatNumber(t *testing.T) {
+	recorded := &recorder{t: t}
+	closedPull := pullJSON(7, map[string]any{"state": "closed"})
+	client, fake := newFakeGitHub(t, map[string]handler{pullsPath + "/7": recorded.wrap(respondJSON(closedPull))})
+
+	err := client.ClosePull(t.Context(), testOwner, testRepo, 7)
+
+	if err != nil {
+		t.Fatalf("ClosePull: %v", err)
+	}
+	requirePaths(t, fake, pullsPath+"/7")
+	requireEveryBody(t, recorded, 1, `{"state":"closed"}`)
+	exchange := recorded.All()[0]
+	if exchange.Method != http.MethodPatch {
+		t.Errorf("method = %s, want PATCH", exchange.Method)
+	}
+	if got := exchange.Header.Get("Authorization"); got != "Bearer "+testToken {
+		t.Errorf("Authorization = %q, want the bearer token", got)
+	}
+}
+
+func TestClosePullRetriesAGatewayFailureWithTheWholeBody(t *testing.T) {
+	recorded := &recorder{t: t}
+	route := recorded.wrap(failThenServe(1, http.StatusBadGateway, respondJSON(pullJSON(12, nil))))
+	client, _ := newFakeGitHub(t, map[string]handler{pullURL: route})
+
+	err := client.ClosePull(t.Context(), testOwner, testRepo, 12)
+
+	if err != nil {
+		t.Fatalf("ClosePull: %v, want the second attempt to close it", err)
+	}
+	requireEveryBody(t, recorded, 2, `{"state":"closed"}`)
+}
+
+func TestClosePullFailureNamesThePullRequestAndKeepsGitHubsReason(t *testing.T) {
+	answer := `{"message":"Validation Failed"}`
+	client, _ := newFakeGitHub(t, map[string]handler{pullURL: respond(http.StatusUnprocessableEntity, answer)})
+
+	err := client.ClosePull(t.Context(), testOwner, testRepo, 12)
+
+	requireFailure(t, err, github.ErrStatus)
+	if want := "closing pull request #12 of abrosimov/project: "; !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("err = %q, want it to start with %q", err, want)
+	}
+	if github.StatusOf(err) != http.StatusUnprocessableEntity || !strings.Contains(err.Error(), "Validation Failed") {
+		t.Errorf("err = %q, want the 422 and GitHub's reason", err)
+	}
+}
+
+func TestClosePullAsksForThePullRequestsWritePermission(t *testing.T) {
+	requireWriteRefusalsNamePermission(t, pullURL, github.PermissionPullRequests, func(t *testing.T, client *github.Client) error {
+		return client.ClosePull(t.Context(), testOwner, testRepo, 12)
+	})
+}

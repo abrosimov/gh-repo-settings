@@ -1,0 +1,110 @@
+# Managed by gh-repo-settings from fleet/baseline.yml.tmpl. workflow-sync
+# replaces any change made here, and repo-conformance reports one until then.
+name: baseline
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions: {}
+
+# A newer push to a pull request cancels its older run. Runs on master get a
+# group per commit, so no commit is left without a verdict.
+concurrency:
+  group: baseline-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: {{ .Runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The full history, so the base branch is there to scan the change
+      # against.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the change's commits
+        uses: docker://{{ .Image }}
+        with:
+          args: gitleaks
+
+  actionlint:
+    name: actionlint
+    runs-on: {{ .Runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Lint the workflows
+        uses: docker://{{ .Image }}
+        with:
+          args: actionlint --runner {{ .Runner }}
+
+  zizmor:
+    name: zizmor
+    runs-on: {{ .Runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The token turns on the online audits: impostor commits and actions
+      # with known vulnerabilities.
+      - name: Audit the workflows
+        uses: docker://{{ .Image }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          args: zizmor
+
+  policy:
+    name: policy
+    runs-on: {{ .Runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the workflow policy
+        uses: docker://{{ .Image }}
+        with:
+          args: policy --stage {{ .Stage }} --profile {{ .Profile }} --runner {{ .Runner }}
+
+  # The check the ruleset requires from the gated stage on. It must never be
+  # skipped, because a skipped required check does not block a merge.
+  baseline:
+    name: baseline
+    if: always()
+    needs: [gitleaks, actionlint, zizmor, policy]
+    runs-on: {{ .Runner }}
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed
+        uses: docker://{{ .Image }}
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        with:
+          args: gate

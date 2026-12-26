@@ -72,6 +72,27 @@ variable "owner_push_bypass" {
   default     = false
 }
 
+variable "tag_rulesets" {
+  description = "Tag rulesets beyond the baseline, by ruleset name. include lists the tag patterns each covers, as refs/tags/<pattern>; update forbids moving a matching tag and deletion forbids deleting one. Nobody bypasses them, the admin role included, and creating a matching tag stays allowed."
+  type = map(object({
+    include  = list(string)
+    update   = optional(bool, false)
+    deletion = optional(bool, false)
+  }))
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = !contains(keys(var.tag_rulesets), "baseline")
+    error_message = "A tag ruleset cannot be named baseline: that is the name of the default branch's ruleset."
+  }
+
+  validation {
+    condition     = alltrue([for ruleset in values(var.tag_rulesets) : length(ruleset.include) > 0 && alltrue([for pattern in ruleset.include : startswith(pattern, "refs/tags/")])])
+    error_message = "Every tag ruleset must include at least one pattern, and each must start with refs/tags/."
+  }
+}
+
 variable "sha_pinning_required" {
   description = "Whether to require every action, including those from the owner and from GitHub, to be pinned to a full commit SHA. Reusable workflows can still be referenced by tag. A workflow that uses an action by tag stops starting once this is on. False leaves the repository's current setting untouched rather than turning it off."
   type        = bool

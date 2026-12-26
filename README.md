@@ -11,6 +11,7 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 |---|---|
 | Merging | merge commit only, squash and rebase off; auto-merge on; head branch deleted after merge |
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
+| Tag rulesets | none, unless an entry in `abrosimov` declares `tag_rulesets` (see [Creating a repository](#creating-a-repository)): each, by its name, covers the tag patterns it includes and forbids moving (`update`) or deleting (`deletion`) a matching tag, or both; nobody bypasses it, the admin role included, and creating a matching tag stays allowed |
 | CI gate | on every repository, without exception: the check `required` from GitHub Actions must pass (`required_checks` adds others a repository reports from a workflow of their own); not required to be up to date with the base. The plan stops while a repository's default branch carries no run of these checks (see [Gating every repository on CI](#gating-every-repository-on-ci)) |
 | Actions | on everywhere, with no switch, since every repository is gated on its CI; all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Fleet CI policy | per repository, by stage: the managed workflow `baseline.yml` (gitleaks, actionlint, zizmor, the workflow rules), its check `baseline` from the gated stage on, and the workflow rules checked on every plan (see [Fleet CI policy](#fleet-ci-policy)) |
@@ -67,6 +68,27 @@ edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}
 and the CI gate have no switch: every repository has both. Renovate follows the visibility, and a
 private repository is added with `renovate_private = true` in its entry, so `managed-by-renovate`
 is the one topic not to edit on GitHub, and declaring it in `topics` has no effect.
+
+A repository in `abrosimov` whose published tags must never change once pushed, such as Go module
+versions, which the Go checksum database fixes on first fetch, declares a tag ruleset in its entry,
+by name:
+
+```hcl
+"ergaleia-proto" = {
+  tag_rulesets = {
+    "release-tags" = {
+      include  = ["refs/tags/v*"] # tag patterns, each starting with refs/tags/
+      update   = true             # a matching tag cannot be moved
+      deletion = true             # a matching tag cannot be deleted
+    }
+  }
+}
+```
+
+Nobody bypasses a tag ruleset, the admin role included, so a tag it covers is fixed for good once
+pushed. Creating a matching tag stays allowed, to a release workflow's `GITHUB_TOKEN` too. Unlike
+presentation, `tag_rulesets` is policy: it applies on every plan, and a ruleset edited or deleted
+on GitHub is restored by the next apply.
 
 The list and GitHub must agree. A repository created by hand on GitHub stops every plan until it has
 an entry — the plan names it — and the daily scheduled plan on `master` fails until then, which

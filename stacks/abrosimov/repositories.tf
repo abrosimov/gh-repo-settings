@@ -45,6 +45,9 @@ locals {
   #                                 # with a deploy key from the secret DEFAULT_BRANCH_PUSH_KEY
   #     owner_push_bypass = true    # optional: the owner pushes to the default branch past every rule
   #     renovate_private = true     # optional: Renovate covers it although it is private
+  #     tag_rulesets = {            # optional: tag rulesets nobody bypasses, by name
+  #       "release-tags" = { include = ["refs/tags/v*"], update = true, deletion = true }
+  #     }
   #   }
   declared_repositories = {
     # GitHub reads default community health files only from a public .github.
@@ -74,10 +77,19 @@ locals {
       description = "One command-line tool for the owner's projects, artefacts and AI agent tools"
       topics      = ["go", "cli"]
     }
+    # Its release workflow tags release commits no branch contains as Go
+    # module versions, which the Go checksum database fixes once fetched.
     "ergaleia-proto" = {
       visibility  = "public"
       description = "Protobuf schemas of ergaleia, released as a Go module and a Python package"
       topics      = ["protobuf", "go", "python"]
+      tag_rulesets = {
+        "release-tags" = {
+          include  = ["refs/tags/v*"]
+          update   = true
+          deletion = true
+        }
+      }
     }
     "fpf-to-obsidian-vault-converter" = {}
     "gh-repo-settings" = {
@@ -180,6 +192,7 @@ locals {
         # Off unless a tool on the owner's machine pushes to it unattended.
         owner_push_bypass = try(repo.owner_push_bypass, false)
         renovate_private  = try(repo.renovate_private, false)
+        tag_rulesets      = try(repo.tag_rulesets, {})
       },
     )
   }
@@ -226,6 +239,7 @@ module "repo" {
   actions_push_bypass  = each.value.actions_push_bypass
   owner_push_bypass    = each.value.owner_push_bypass
   renovate_private     = each.value.renovate_private
+  tag_rulesets         = each.value.tag_rulesets
   sha_pinning_required = local.enforce_sha_pinning
 }
 

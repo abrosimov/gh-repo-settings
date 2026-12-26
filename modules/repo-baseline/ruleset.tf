@@ -117,3 +117,27 @@ resource "github_actions_secret" "default_branch_push_key" {
   secret_name = "DEFAULT_BRANCH_PUSH_KEY"
   value       = tls_private_key.default_branch_push[0].private_key_openssh
 }
+
+# Tags that must never change once pushed, such as Go module versions, which
+# the Go checksum database fixes on first fetch. No bypass actor: with one,
+# the owner could still move or delete such a tag.
+resource "github_repository_ruleset" "tag" {
+  for_each = var.tag_rulesets
+
+  name        = each.key
+  repository  = github_repository.this.name
+  target      = "tag"
+  enforcement = "active"
+
+  conditions {
+    ref_name {
+      include = each.value.include
+      exclude = []
+    }
+  }
+
+  rules {
+    update   = each.value.update
+    deletion = each.value.deletion
+  }
+}

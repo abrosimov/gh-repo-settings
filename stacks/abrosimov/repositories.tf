@@ -74,6 +74,11 @@ locals {
       description = "One command-line tool for the owner's projects, artefacts and AI agent tools"
       topics      = ["go", "cli"]
     }
+    "ergaleia-proto" = {
+      visibility  = "public"
+      description = "Protobuf schemas of ergaleia, released as a Go module and a Python package"
+      topics      = ["protobuf", "go", "python"]
+    }
     "fpf-to-obsidian-vault-converter" = {}
     "gh-repo-settings" = {
       visibility  = "public"

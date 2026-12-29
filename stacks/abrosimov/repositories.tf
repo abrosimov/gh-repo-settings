@@ -26,13 +26,15 @@ locals {
   # Every repository of this owner, forks aside. A repository on GitHub but
   # not here stops the plan; one here but not on GitHub is created.
   # visibility, description, topics, is_template and template apply at
-  # creation only; afterwards they are presentation and stay with GitHub.
-  # GitHub Actions and the CI gate are no entry's choice: every repository
-  # has both. Renovate covers every public repository, and a private one only
+  # creation only; afterwards they are presentation and stay with GitHub,
+  # except a visibility the entry declares with visibility_managed, which
+  # applies on every plan. GitHub Actions and the CI gate are no entry's
+  # choice: every repository has both. Renovate covers every public repository, and a private one only
   # when its entry declares renovate_private.
   #
   #   "new-service" = {
   #     visibility      = "private" # required to create
+  #     visibility_managed = true   # optional: visibility applies on every plan, not at creation only
   #     description     = "…"
   #     topics          = ["go"]    # optional
   #     is_template     = false     # optional
@@ -64,8 +66,11 @@ locals {
     "autarkeia" = {
       visibility = "private"
     }
-    "cv"           = {}
-    "daidalos"     = {}
+    "cv" = {}
+    "daidalos" = {
+      visibility         = "public"
+      visibility_managed = true
+    }
     "devbox-setup" = {}
     # The weekly drive-backup LaunchAgent on each of the owner's machines
     # commits its archives and pushes them to the default branch unattended.
@@ -193,6 +198,8 @@ locals {
         owner_push_bypass = try(repo.owner_push_bypass, false)
         renovate_private  = try(repo.renovate_private, false)
         tag_rulesets      = try(repo.tag_rulesets, {})
+        # Null leaves the visibility with GitHub once the repository exists.
+        enforced_visibility = try(repo.visibility_managed, false) ? try(repo.visibility, null) : null
       },
     )
   }
@@ -211,6 +218,13 @@ resource "terraform_data" "inventory" {
     precondition {
       condition     = alltrue([for name in local.repositories_to_create : try(local.declared_repositories[name].visibility, null) != null])
       error_message = "Repositories in declared_repositories but not on GitHub, without a visibility to create them with: ${join(", ", sort([for name in local.repositories_to_create : name if try(local.declared_repositories[name].visibility, null) == null]))}. Declare a visibility to create one, or remove the entry of one that was archived, transferred or deleted (see the README)."
+    }
+
+    # Without a visibility, visibility_managed would leave it with GitHub
+    # while the entry reads as if it were enforced.
+    precondition {
+      condition     = alltrue([for name, repo in local.declared_repositories : !try(repo.visibility_managed, false) || try(repo.visibility, null) != null])
+      error_message = "Entries declaring visibility_managed without a visibility: ${join(", ", sort([for name, repo in local.declared_repositories : name if try(repo.visibility_managed, false) && try(repo.visibility, null) == null]))}. Declare the visibility the repository must have."
     }
 
     # The module would ignore the attribute, so a private repository declared
@@ -240,6 +254,7 @@ module "repo" {
   owner_push_bypass    = each.value.owner_push_bypass
   renovate_private     = each.value.renovate_private
   tag_rulesets         = each.value.tag_rulesets
+  enforced_visibility  = each.value.enforced_visibility
   sha_pinning_required = local.enforce_sha_pinning
 }
 

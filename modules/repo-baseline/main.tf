@@ -1,4 +1,9 @@
 locals {
+  # What keys off visibility follows what GitHub reports, not
+  # enforced_visibility: the API refuses secret scanning on a repository
+  # that is still private, and the provider sends security_and_analysis
+  # before it changes the visibility. A repository made public by
+  # enforced_visibility gains them on the apply after.
   is_public = var.visibility == "public"
 
   # The self-hosted Renovate runner, configured in another repository,
@@ -19,15 +24,18 @@ locals {
 
 # Policy only. Identity and presentation — description, topics, visibility,
 # whether it is a template — are set when OpenTofu creates the repository
-# and stay with whoever edits them on GitHub afterwards, so the baseline can
-# never flip a private repository public. The one exception is the Renovate
-# topic, which is policy and follows the visibility, or renovate_private, on
-# every plan. Every
+# and stay with whoever edits them on GitHub afterwards, so the baseline
+# flips a repository's visibility only where enforced_visibility asks it to.
+# The other exception is the Renovate topic, which is policy and follows the
+# visibility, or renovate_private, on every plan. Every
 # repository must survive any mistake in this configuration: prevent_destroy
 # stops the plan, archive_on_destroy is the second line.
 resource "github_repository" "this" {
-  name        = var.name
-  visibility  = var.visibility
+  name = var.name
+  # Not in ignore_changes, which cannot differ per repository: without
+  # enforced_visibility this is the visibility GitHub reports, so the plan
+  # never changes it.
+  visibility  = coalesce(var.enforced_visibility, var.visibility)
   description = var.description
   topics      = local.topics
   is_template = var.is_template
@@ -90,7 +98,6 @@ resource "github_repository" "this" {
     ignore_changes = [
       description,
       homepage_url,
-      visibility,
       private,
       is_template,
       template,

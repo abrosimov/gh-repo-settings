@@ -4,12 +4,23 @@ variable "name" {
 }
 
 variable "visibility" {
-  description = "Repository visibility as GitHub reports it, or as declared for a repository OpenTofu is about to create. Read, never written: the baseline does not change who can see a repository. The self-hosted Renovate runner covers the repository when it is public, and when it is private only with renovate_private."
+  description = "Repository visibility as GitHub reports it, or as declared for a repository OpenTofu is about to create. Written only to create the repository; enforced_visibility changes an existing one. Secret scanning, push protection and Renovate follow it: the self-hosted Renovate runner covers the repository when it is public, and when it is private only with renovate_private."
   type        = string
 
   validation {
     condition     = contains(["public", "private", "internal"], var.visibility)
     error_message = "The visibility must be public, private or internal."
+  }
+}
+
+variable "enforced_visibility" {
+  description = "Visibility the repository must have, applied on every plan and restored after an edit on GitHub; null leaves it with GitHub. Secret scanning, push protection and Renovate follow visibility, what GitHub reports, so a repository this makes public gains them on the next apply."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = contains(["public", "private", "internal"], coalesce(var.enforced_visibility, "public"))
+    error_message = "The enforced visibility must be public, private, internal or null."
   }
 }
 

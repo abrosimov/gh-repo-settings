@@ -19,8 +19,10 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 | Renovate | on for every public repository, and on a private one only when its entry in `abrosimov` declares `renovate_private = true`: the self-hosted Renovate runner covers a repository only when it carries the topic `managed-by-renovate`, which the baseline adds to those repositories and removes from any other. An entry declaring `renovate_enabled` stops the plan |
 
 The default branch is always `master`. Identity and presentation — name, description, topics,
-visibility — are set only when OpenTofu creates a repository and never touched afterwards. The one
-exception is the topic `managed-by-renovate`: it is policy, follows the visibility GitHub reports
+visibility — are set only when OpenTofu creates a repository and never touched afterwards, except
+the visibility of an entry in `abrosimov` declaring `visibility_managed` (see
+[Changing the visibility](#changing-the-visibility)). The other exception is the topic
+`managed-by-renovate`: it is policy, follows the visibility GitHub reports
 (the declared one for a repository about to be created) and `renovate_private` on every plan, and
 is added or removed on
 GitHub by the next apply whatever was set there by hand. A repository made public or private on
@@ -63,8 +65,9 @@ In `abrosimov` it is generated from `repo-template`: a pinned Renovate preset, C
 `template = null` for an empty repository with an initial commit instead; `abrosimov-tech` has no
 template yet. Later changes to the template never reach repositories already generated from it.
 
-Visibility, description, topics and `is_template` are presentation, set at creation only; later
-edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). GitHub Actions
+Visibility, description, topics and `is_template` are presentation, set at creation only, unless
+the entry declares `visibility_managed` (see
+[Changing the visibility](#changing-the-visibility)); later edits happen on GitHub, which is why most existing entries are empty (`"cv" = {}`). GitHub Actions
 and the CI gate have no switch: every repository has both. Renovate follows the visibility, and a
 private repository is added with `renovate_private = true` in its entry, so `managed-by-renovate`
 is the one topic not to edit on GitHub, and declaring it in `topics` has no effect.
@@ -93,6 +96,28 @@ on GitHub is restored by the next apply.
 The list and GitHub must agree. A repository created by hand on GitHub stops every plan until it has
 an entry — the plan names it — and the daily scheduled plan on `master` fails until then, which
 GitHub reports by mail. Adding the entry adopts the repository on the next apply.
+
+## Changing the visibility
+
+A repository in `abrosimov` that must change its visibility after creation, or keep the one it
+has, declares it with `visibility_managed`:
+
+```hcl
+"daidalos" = {
+  visibility         = "public"
+  visibility_managed = true
+}
+```
+
+The declared visibility then applies on every plan, and one changed on GitHub is restored by the
+next apply. An entry declaring `visibility_managed` without a visibility stops the plan. Every other
+entry keeps the visibility GitHub reports, so its plan never changes it.
+
+Secret scanning, push protection and Renovate follow the visibility GitHub reports, not the
+declared one: GitHub refuses secret scanning on a repository that is still private, and the
+provider sends it before it changes the visibility. So a repository made public this way gains
+them on the apply after the one that made it public: re-run the `apply` job of that run on
+`master`, or let the next merge do it.
 
 ## Default branch
 

@@ -110,7 +110,6 @@ locals {
       description = "Homebrew tap for abrosimov's command-line tools"
       template    = null
     }
-    "kadmos"                  = {}
     "llm-orchestrator"        = {}
     "llm-tools-configuration" = {}
     "mechane" = {
@@ -171,7 +170,7 @@ locals {
     if !repo.fork
   }
 
-  undeclared_repositories = setsubtract(keys(local.discovered_repositories), keys(local.declared_repositories))
+  undeclared_repositories = setsubtract(keys(local.discovered_repositories), setunion(keys(local.declared_repositories), local.archiving_names))
   repositories_to_create  = setsubtract(keys(local.declared_repositories), keys(local.discovered_repositories))
 
   # What GitHub reports wins over the declared presentation once the

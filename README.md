@@ -482,9 +482,29 @@ configuration into a `fallback` block, initialise a new recipients file, apply, 
 If every key is lost, delete the state files and apply: the `import` blocks adopt every repository
 again, so nothing is lost but the history.
 
+## Archiving a repository
+
+In `abrosimov`, OpenTofu archives a repository, and renames it on the way if its name is to be
+reused. In one pull request, drop its entry from `declared_repositories`, and in
+`stacks/abrosimov/archived.tf` add it to `archived_repositories` and carry its state over:
+
+```hcl
+"<name>-legacy" = { renamed_from = "<name>" }
+
+moved {
+  from = module.repo["<name>"].github_repository.this
+  to   = github_repository.archived["<name>-legacy"]
+}
+```
+
+The apply removes the baseline's rules from the repository, then renames and archives it. Once it
+has run, a second pull request drops `renamed_from` and the `moved` block; only then can
+`declared_repositories` declare a new repository under the old name. The entry in
+`archived_repositories` stays.
+
 ## When a repository leaves the set
 
-Archiving, transferring or deleting a repository removes it from discovery while its entry is still
+Archiving by hand, transferring or deleting a repository removes it from discovery while its entry is still
 in `declared_repositories`, and the plan stops: an entry with no visibility cannot be created, and
 one with a visibility would be created again. Open a pull request that drops the entry; dropping it
 alone stops the plan at `prevent_destroy`, so before merging, forget the repository from the state

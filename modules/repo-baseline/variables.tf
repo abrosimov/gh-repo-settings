@@ -104,6 +104,20 @@ variable "tag_rulesets" {
   }
 }
 
+variable "environments" {
+  description = "Deployment environments, by name, each with the branch patterns whose workflow runs may deploy to it; a run from any other branch, or from a tag, never reaches the environment or the secrets it holds. Secret values stay with GitHub, set with gh secret set --env."
+  type = map(object({
+    branches = list(string)
+  }))
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = alltrue([for environment in values(var.environments) : length(environment.branches) > 0])
+    error_message = "Every environment must allow at least one branch: an environment without one is open to every branch."
+  }
+}
+
 variable "sha_pinning_required" {
   description = "Whether to require every action, including those from the owner and from GitHub, to be pinned to a full commit SHA. Reusable workflows can still be referenced by tag. A workflow that uses an action by tag stops starting once this is on. False leaves the repository's current setting untouched rather than turning it off."
   type        = bool

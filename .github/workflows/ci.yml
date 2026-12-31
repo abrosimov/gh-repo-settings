@@ -194,7 +194,7 @@ jobs:
     name: gitleaks
     permissions:
       contents: read
-    uses: abrosimov/.github/.github/workflows/gitleaks.yml@cd9f9490c07d119bb9d0b0d21da3bf9cd9714f41 # master
+    uses: abrosimov/.github/.github/workflows/gitleaks.yml@06a95d83f7c7bc5d5e5bf98d63b038b11f14e7f2 # master
 
   # Builds the fleet-baseline image without pushing it, so a change that
   # breaks the image fails before it merges.

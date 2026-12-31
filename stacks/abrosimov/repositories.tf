@@ -50,6 +50,9 @@ locals {
   #     tag_rulesets = {            # optional: tag rulesets nobody bypasses, by name
   #       "release-tags" = { include = ["refs/tags/v*"], update = true, deletion = true }
   #     }
+  #     environments = {            # optional: deployment environments, by name, and the branches that reach them
+  #       "pypi" = { branches = ["master"] }
+  #     }
   #   }
   declared_repositories = {
     # GitHub reads default community health files only from a public .github.
@@ -83,7 +86,9 @@ locals {
       topics      = ["go", "cli"]
     }
     # Its release workflow tags release commits no branch contains as Go
-    # module versions, which the Go checksum database fixes once fetched.
+    # module versions, which the Go checksum database fixes once fetched,
+    # and publishes the Python package from the environment pypi, the one
+    # its trusted publisher on PyPI names.
     "ergaleia-proto" = {
       visibility  = "public"
       description = "Protobuf schemas of ergaleia, released as a Go module and a Python package"
@@ -94,6 +99,9 @@ locals {
           update   = true
           deletion = true
         }
+      }
+      environments = {
+        "pypi" = { branches = ["master"] }
       }
     }
     "fpf-to-obsidian-vault-converter" = {}
@@ -197,6 +205,7 @@ locals {
         owner_push_bypass = try(repo.owner_push_bypass, false)
         renovate_private  = try(repo.renovate_private, false)
         tag_rulesets      = try(repo.tag_rulesets, {})
+        environments      = try(repo.environments, {})
         # Null leaves the visibility with GitHub once the repository exists.
         enforced_visibility = try(repo.visibility_managed, false) ? try(repo.visibility, null) : null
       },
@@ -253,6 +262,7 @@ module "repo" {
   owner_push_bypass    = each.value.owner_push_bypass
   renovate_private     = each.value.renovate_private
   tag_rulesets         = each.value.tag_rulesets
+  environments         = each.value.environments
   enforced_visibility  = each.value.enforced_visibility
   sha_pinning_required = local.enforce_sha_pinning
 }
@@ -265,6 +275,31 @@ import {
   for_each = { for name, repo in local.discovered_repositories : name => repo if contains(keys(local.declared_repositories), name) }
 
   to = module.repo[each.key].github_repository.this
+  id = each.key
+}
+
+# GitHub creates an environment the first time a job names it, so a declared
+# environment often exists before its entry does; it is adopted rather than
+# created again. Only existing repositories are read: one about to be created
+# has no environments yet.
+data "github_repository_environments" "declared" {
+  for_each = toset([for name, repo in local.repositories : name if length(repo.environments) > 0 && contains(keys(local.discovered_repositories), name)])
+
+  repository = each.key
+}
+
+import {
+  for_each = merge([
+    for name, environments in data.github_repository_environments.declared : {
+      for environment in environments.environments : "${name}:${environment.name}" => {
+        repository  = name
+        environment = environment.name
+      }
+      if contains(keys(local.repositories[name].environments), environment.name)
+    }
+  ]...)
+
+  to = module.repo[each.value.repository].github_repository_environment.this[each.value.environment]
   id = each.key
 }
 

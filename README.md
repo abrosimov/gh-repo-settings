@@ -12,6 +12,7 @@ Every repository gets the same policy from [`modules/repo-baseline`](modules/rep
 | Merging | merge commit only, squash and rebase off; auto-merge on; head branch deleted after merge |
 | Ruleset `baseline` on the default branch | no deletion, no force-push, signed commits required, pull request required with zero approvals, merge commit only; the admin role bypasses it only when merging a pull request, never by pushing, except in a repository declaring `owner_push_bypass`, where it may push past every rule; in a repository declaring `actions_push_bypass` a deploy key with write access bypasses it, and the repository's workflows push with the one OpenTofu creates and stores in the Actions secret `DEFAULT_BRANCH_PUSH_KEY` — a push with it bypasses every rule, signed commits included, and, unlike a `GITHUB_TOKEN` push, starts workflow runs. It is the only ruleset on a default branch |
 | Tag rulesets | none, unless an entry in `abrosimov` declares `tag_rulesets` (see [Creating a repository](#creating-a-repository)): each, by its name, covers the tag patterns it includes and forbids moving (`update`) or deleting (`deletion`) a matching tag, or both; nobody bypasses it, the admin role included, and creating a matching tag stays allowed |
+| Environments | none, unless an entry in `abrosimov` declares `environments` (see [Creating a repository](#creating-a-repository)): each, by its name, is reached only by workflow runs from the branches it lists; an environment GitHub already has is adopted. Secret values stay with GitHub |
 | CI gate | on every repository, without exception: the check `required` from GitHub Actions must pass (`required_checks` adds others a repository reports from a workflow of their own); not required to be up to date with the base. The plan stops while a repository's default branch carries no run of these checks (see [Gating every repository on CI](#gating-every-repository-on-ci)) |
 | Actions | on everywhere, with no switch, since every repository is gated on its CI; all actions allowed; pinning to a full commit SHA enforced (`enforce_sha_pinning` in the stack); `GITHUB_TOKEN` read-only by default and unable to approve pull requests |
 | Fleet CI policy | per repository, by stage: the managed workflow `baseline.yml` (gitleaks, actionlint, zizmor, the workflow rules), its check `baseline` from the gated stage on, and the workflow rules checked on every plan (see [Fleet CI policy](#fleet-ci-policy)) |
@@ -92,6 +93,23 @@ Nobody bypasses a tag ruleset, the admin role included, so a tag it covers is fi
 pushed. Creating a matching tag stays allowed, to a release workflow's `GITHUB_TOKEN` too. Unlike
 presentation, `tag_rulesets` is policy: it applies on every plan, and a ruleset edited or deleted
 on GitHub is restored by the next apply.
+
+A repository whose workflows publish or deploy from an environment, such as a package released to
+PyPI through trusted publishing, declares that environment and the branches that may reach it:
+
+```hcl
+"ergaleia-proto" = {
+  environments = {
+    "pypi" = { branches = ["master"] } # branch patterns; at least one
+  }
+}
+```
+
+A run from any other branch, or from a tag, waits for the environment and never gets it, so neither
+its secrets nor a registry's trusted publisher, which names the environment, trust it. GitHub
+creates an environment the first time a job names it, open to every branch; the next apply adopts
+it and restricts it. Like `tag_rulesets`, `environments` is policy and is restored on every apply.
+Secret values are set with `gh secret set --env`, never through OpenTofu.
 
 The list and GitHub must agree. A repository created by hand on GitHub stops every plan until it has
 an entry — the plan names it — and the daily scheduled plan on `master` fails until then, which
